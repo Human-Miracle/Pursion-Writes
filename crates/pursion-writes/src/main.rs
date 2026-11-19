@@ -17,6 +17,8 @@ mod focus;
 #[cfg(target_os = "macos")]
 mod fonts;
 #[cfg(target_os = "macos")]
+mod fontsize;
+#[cfg(target_os = "macos")]
 mod layout;
 #[cfg(target_os = "macos")]
 mod library;
@@ -31,6 +33,8 @@ mod palette;
 #[cfg(target_os = "macos")]
 mod pos;
 #[cfg(target_os = "macos")]
+mod preview;
+#[cfg(target_os = "macos")]
 mod search_panel;
 #[cfg(target_os = "macos")]
 mod selftest;
@@ -38,6 +42,8 @@ mod selftest;
 mod session;
 #[cfg(target_os = "macos")]
 mod snapshot;
+#[cfg(target_os = "macos")]
+mod stats;
 #[cfg(target_os = "macos")]
 mod styling;
 #[cfg(target_os = "macos")]
@@ -48,6 +54,8 @@ mod text_view;
 mod theme;
 #[cfg(target_os = "macos")]
 mod typewriter;
+#[cfg(target_os = "macos")]
+mod view;
 
 // Linked now so versions are pinned and resolved; later phases use them.
 use pursion_search as _;

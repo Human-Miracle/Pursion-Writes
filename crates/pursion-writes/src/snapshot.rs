@@ -46,6 +46,17 @@ pub fn schedule_from_env() {
 }
 
 fn capture(mtm: MainThreadMarker, path: &std::path::Path) {
+    // A cached view render cannot capture web content: ask the web view.
+    let mut shown_preview = false;
+    crate::delegate::with_app(|app| {
+        if let Some(preview) = app.preview().filter(|p| p.is_visible()) {
+            preview.snapshot(path.to_path_buf());
+            shown_preview = true;
+        }
+    });
+    if shown_preview {
+        return;
+    }
     let windows = NSApplication::sharedApplication(mtm).windows();
     let Some(view) = windows.firstObject().and_then(|w| w.contentView()) else {
         eprintln!("snapshot: no window to capture");

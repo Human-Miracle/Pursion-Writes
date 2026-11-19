@@ -1,0 +1,88 @@
+/* Preview stylesheet (⌘R). Same tokens as the editor: one family, one
+   size, weight as the only variation, 64-character measure, 1.5 line
+   height, blue as the only accent. The size comes from --size. */
+:root {
+  --bg: #F7F7F5;
+  --text: #1F1F1F;
+  --syntax: #B0B0AC;
+  --faint: #8A8A86;
+  --accent: #16A0F5;
+  --rule: #DEDEDA;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1B1B1B;
+    --text: #D4D4D4;
+    --syntax: #5C5C5C;
+    --faint: #8C8C8C;
+    --accent: #2AAAFF;
+    --rule: #333333;
+  }
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "iA Writer Quattro S", "iA Writer Quattro", ui-monospace, Menlo, monospace;
+  font-size: var(--size);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+main {
+  max-width: 64ch;
+  margin: 0 auto;
+  padding: 48px 24px 96px;
+}
+h1, h2, h3, h4, h5, h6 {
+  font-size: 1em;
+  font-weight: 700;
+  line-height: 1.5;
+  margin: 1.5em 0 0;
+}
+main > :first-child { margin-top: 0; }
+p, ul, ol, blockquote, pre, table, hr, dl { margin: 1.5em 0 0; }
+h1 + p, h2 + p, h3 + p, h4 + p, h5 + p, h6 + p,
+h1 + ul, h2 + ul, h3 + ul, h1 + ol, h2 + ol, h3 + ol { margin-top: 0; }
+ul { padding-left: 2ch; }
+ol { padding-left: 3ch; }
+li { margin: 0; }
+li > ul, li > ol, li > p { margin-top: 0; }
+ul:has(> li > input[type="checkbox"]) { list-style: none; padding-left: 0; }
+input[type="checkbox"] { margin: 0 1ch 0 0; accent-color: var(--accent); }
+a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.15em; }
+strong { font-weight: 700; }
+em { font-style: italic; }
+del { color: var(--faint); }
+blockquote {
+  padding: 0 0 0 2ch;
+  border-left: 2px solid var(--syntax);
+  color: var(--text);
+}
+blockquote > :first-child { margin-top: 0; }
+code, pre, kbd, samp {
+  font-family: "iA Writer Mono S", "iA Writer Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 1em;
+}
+code { color: var(--text); }
+pre {
+  overflow-x: auto;
+  padding: 0 0 0 2ch;
+  border-left: 2px solid var(--rule);
+  line-height: 1.5;
+}
+pre code { padding: 0; background: none; }
+hr { border: 0; border-top: 1px solid var(--rule); margin-top: 1.5em; }
+img { max-width: 100%; height: auto; display: block; margin: 1.5em 0 0; }
+p > img:only-child { margin-top: 0; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 0 1ch 0 0; vertical-align: top; }
+th { font-weight: 700; border-bottom: 1px solid var(--rule); }
+.footnote-definition { margin-top: 1.5em; color: var(--faint); }
+.footnote-definition p { display: inline; margin: 0; }
+sup.footnote-reference { font-size: 0.75em; line-height: 0; }
+::selection { background: color-mix(in srgb, var(--accent) 25%, transparent); }
+@media (max-width: 480px) { main { padding: 32px 16px 64px; } }

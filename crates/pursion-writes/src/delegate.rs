@@ -28,10 +28,11 @@ use objc2_app_kit::{
     NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
     NSAboutPanelOptionCredits, NSAboutPanelOptionVersion, NSAlert, NSAlertFirstButtonReturn,
     NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSColor,
-    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSModalResponseOK,
-    NSMutableParagraphStyle, NSOpenPanel, NSParagraphStyleAttributeName, NSSavePanel,
-    NSTextAlignment, NSTextStorage, NSTextStorageDelegate, NSTextStorageEditActions,
-    NSViewFrameDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSMenuItem, NSMenuItemValidation,
+    NSModalResponseOK, NSMutableParagraphStyle, NSOpenPanel, NSParagraphStyleAttributeName,
+    NSSavePanel, NSTextAlignment, NSTextStorage, NSTextStorageDelegate, NSTextStorageEditActions,
+    NSViewFrameDidChangeNotification, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSDate, NSDateFormatter, NSDictionary, NSInteger,
@@ -44,7 +45,8 @@ use crate::editor::Editor;
 use crate::session::Session;
 use crate::styling::Styler;
 use crate::theme::Theme;
-use crate::{fonts, APP_NAME};
+use crate::view::ViewState;
+use crate::{fonts, fontsize, APP_NAME};
 
 const INITIAL_WINDOW_SIZE: NSSize = NSSize::new(960.0, 720.0);
 const MIN_WINDOW_SIZE: NSSize = NSSize::new(480.0, 320.0);
@@ -89,6 +91,8 @@ pub struct Ivars {
     /// The window close was confirmed (and saved): quitting needs no
     /// second prompt.
     closing: Cell<bool>,
+    /// Preview, stats overlay and font size (see `view.rs`).
+    view: ViewState,
 }
 
 /// What a save attempt needs next.
@@ -193,6 +197,31 @@ define_class!(
             self.ivars().closing.set(ok);
             ok
         }
+
+        // SAFETY: signature matches `-windowWillEnterFullScreen:`.
+        #[unsafe(method(windowWillEnterFullScreen:))]
+        fn window_will_enter_full_screen(&self, _notification: &NSNotification) {
+            // A calm page: no title text while the title bar is revealed.
+            if let Some(window) = self.ivars().window.get() {
+                window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+            }
+        }
+
+        // SAFETY: signature matches `-windowDidExitFullScreen:`.
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, _notification: &NSNotification) {
+            if let Some(window) = self.ivars().window.get() {
+                window.setTitleVisibility(NSWindowTitleVisibility::Visible);
+            }
+        }
+    }
+
+    // SAFETY: `validateMenuItem:` has the documented signature.
+    unsafe impl NSMenuItemValidation for AppDelegate {
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            self.validate_view_item(item)
+        }
     }
 
     // SAFETY: NSTextStorageDelegate has no safety requirements.
@@ -242,6 +271,32 @@ define_class!(
         fn save_file_action(&self, _sender: Option<&AnyObject>) {
             self.save(Prompt::Ask);
         }
+
+        // SAFETY: action-method signatures, as above (View menu).
+        #[unsafe(method(togglePreview:))]
+        fn toggle_preview_action(&self, _sender: Option<&AnyObject>) {
+            self.toggle_preview();
+        }
+
+        #[unsafe(method(toggleStats:))]
+        fn toggle_stats_action(&self, _sender: Option<&AnyObject>) {
+            self.toggle_stats();
+        }
+
+        #[unsafe(method(fontBigger:))]
+        fn font_bigger_action(&self, _sender: Option<&AnyObject>) {
+            self.font_bigger();
+        }
+
+        #[unsafe(method(fontSmaller:))]
+        fn font_smaller_action(&self, _sender: Option<&AnyObject>) {
+            self.font_smaller();
+        }
+
+        #[unsafe(method(fontActual:))]
+        fn font_actual_action(&self, _sender: Option<&AnyObject>) {
+            self.font_actual();
+        }
     }
 );
 
@@ -257,6 +312,7 @@ impl AppDelegate {
             modal: Cell::new(false),
             check_deferred: RefCell::new(None),
             closing: Cell::new(false),
+            view: ViewState::default(),
         });
         // SAFETY: `-[NSObject init]` takes no arguments and returns `self`.
         unsafe { msg_send![super(this), init] }
@@ -268,6 +324,33 @@ impl AppDelegate {
 
     pub fn styler(&self) -> Option<&Styler> {
         self.ivars().styler.get()
+    }
+
+    /// Preview, stats and font-size state (see `view.rs`).
+    pub fn view_state(&self) -> &ViewState {
+        &self.ivars().view
+    }
+
+    /// Restyles the whole document, e.g. after the font size changed.
+    pub fn restyle_all(&self) {
+        let ivars = self.ivars();
+        let (Some(editor), Some(styler)) = (ivars.editor.get(), ivars.styler.get()) else {
+            return;
+        };
+        let Some(storage) = editor.storage() else {
+            return;
+        };
+        let mut guard = ivars.session.borrow_mut();
+        let Some(session) = guard.as_mut() else {
+            return;
+        };
+        ivars.applying.set(true);
+        let restyle = session.highlighter.highlight_all(session.doc.text());
+        storage.beginEditing();
+        styler.apply(&storage, session.doc.text(), &restyle, editor.layout());
+        storage.endEditing();
+        editor.text_view.reapply_marked_attributes(&storage);
+        ivars.applying.set(false);
     }
 
     pub fn window(&self) -> Option<&NSWindow> {
@@ -309,7 +392,9 @@ impl AppDelegate {
     fn open_main_window(&self) {
         let mtm = self.mtm();
         let registered = fonts::register_bundled_fonts();
-        let (font, bundled) = fonts::body_font(fonts::BODY_FONT_SIZE);
+        let font_size = fontsize::stored();
+        self.ivars().view.set_initial_size(font_size);
+        let (font, bundled) = fonts::body_font(font_size);
         eprintln!(
             "{APP_NAME}: registered {registered} font file(s); body font = {} ({})",
             font.fontName(),
@@ -327,6 +412,7 @@ impl AppDelegate {
         window.setTitlebarAppearsTransparent(true);
         window.setBackgroundColor(Some(&theme.background));
         window.setContentMinSize(MIN_WINDOW_SIZE);
+        window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
 
         let editor = Editor::new(mtm, frame, &font, &theme);
         let styler = Styler::new(mtm, &font, editor.layout(), &theme);
@@ -359,6 +445,7 @@ impl AppDelegate {
 
         let initial = self.ivars().initial.borrow_mut().take();
         self.load(initial.unwrap_or_else(Document::new_untitled));
+        self.setup_view(&theme);
         start_autosave_timer();
         if let Some(editor) = self.editor() {
             crate::overlay::install(editor);
@@ -440,6 +527,9 @@ impl AppDelegate {
         if let Some(window) = ivars.window.get() {
             window.setDocumentEdited(true);
         }
+        if let Some(stats) = self.stats() {
+            stats.request_update();
+        }
     }
 
     /// Makes `doc` the open document.
@@ -484,6 +574,13 @@ impl AppDelegate {
         session.missing = None;
         drop(guard);
         self.update_window();
+        // A reload or open while the preview is up: render the new text.
+        if let Some(preview) = self.preview().filter(|p| p.is_visible()) {
+            preview.show(self);
+        }
+        if let Some(stats) = self.stats() {
+            stats.update_now(self);
+        }
     }
 
     /// Title (file name), proxy icon and edited dot.

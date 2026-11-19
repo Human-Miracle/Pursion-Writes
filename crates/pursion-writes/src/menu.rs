@@ -118,8 +118,35 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         ],
     );
 
-    // Writing modes (Focus, Typewriter, Syntax Highlight): see overlay.rs.
-    let (view_item, _) = submenu(mtm, "View", &crate::overlay::view_menu_items(mtm));
+    // View: the writing modes (Focus, Typewriter, Syntax Highlight; their
+    // items target the overlay controller, see overlay.rs), then preview,
+    // font size, stats and full screen, which travel the responder chain to
+    // `AppDelegate` (see view.rs).
+    let cmd_ctrl = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
+    // ⌘+ is ⌘⇧= on most keyboards: a hidden-until-Shift alternate of ⌘=.
+    let bigger_alt = item_with_modifiers(mtm, "Bigger", sel!(fontBigger:), "+", cmd_shift);
+    bigger_alt.setAlternate(true);
+    let mut view_items = crate::overlay::view_menu_items(mtm);
+    view_items.extend([
+        sep(),
+        item(mtm, "Preview", sel!(togglePreview:), "r"),
+        sep(),
+        item(mtm, "Bigger", sel!(fontBigger:), "="),
+        bigger_alt,
+        item(mtm, "Smaller", sel!(fontSmaller:), "-"),
+        item(mtm, "Actual Size", sel!(fontActual:), "0"),
+        sep(),
+        item_with_modifiers(mtm, "Show Stats", sel!(toggleStats:), "i", cmd_opt),
+        sep(),
+        item_with_modifiers(
+            mtm,
+            "Enter Full Screen",
+            sel!(toggleFullScreen:),
+            "f",
+            cmd_ctrl,
+        ),
+    ]);
+    let (view_item, _) = submenu(mtm, "View", &view_items);
 
     let (window_item, window_menu) = submenu(
         mtm,

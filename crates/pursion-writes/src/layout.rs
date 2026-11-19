@@ -107,6 +107,8 @@ pub fn text_width(text: &str, font: &NSFont) -> f64 {
 /// Font-dependent text metrics plus the shared paragraph styles. Rebuild
 /// it when the body font or size changes (⌘+ / ⌘−).
 pub struct TextLayout {
+    /// Point size of the body font this layout was measured with.
+    pub font_size: f64,
     /// Body column width: 64 × advance of `0`.
     pub measure: f64,
     /// Reserved space left of the body column for hanging markers.
@@ -130,6 +132,7 @@ impl TextLayout {
             paragraph_style(hanging_first_line_indent(gutter, marker), gutter)
         });
         Self {
+            font_size: body_font.pointSize(),
             measure,
             gutter,
             line_height: (natural * LINE_HEIGHT_MULTIPLE).ceil(),

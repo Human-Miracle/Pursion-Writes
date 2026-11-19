@@ -18,6 +18,7 @@ const SYNTAX: (u32, u32) = (0xB0B0AC, 0x5C5C5C);
 const SELECTION_ALPHA: (f64, f64) = (0.22, 0.30);
 
 /// The colours the editor needs. All are appearance-dynamic.
+#[derive(Clone)]
 pub struct Theme {
     pub background: Retained<NSColor>,
     pub text: Retained<NSColor>,
