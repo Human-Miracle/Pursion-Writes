@@ -16,6 +16,9 @@
 	<string>com.pursion.writes</string>
 	<key>CFBundleExecutable</key>
 	<string>__EXECUTABLE__</string>
+	<!-- Contents/Resources/AppIcon.icns (made by scripts/make-icon.sh). -->
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleSignature</key>
