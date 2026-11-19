@@ -132,6 +132,9 @@ impl AppDelegate {
         editor.set_body_attributes(styler.body_attributes());
         self.restyle_all();
         crate::preview::scroll_editor(&editor.text_view, &editor.scroll_view, fraction);
+        // New line height: repaint the writing-mode overlays and re-centre
+        // the caret line (typewriter insets were recomputed by `set_font`).
+        crate::overlay::reset(false);
         if let Some(preview) = self.preview() {
             if preview.is_visible() {
                 preview.show(self);

@@ -574,6 +574,54 @@ pub fn install(editor: &Editor) {
     modes.attach(editor);
 }
 
+/// The editor shows a different document (`new_document`), or the same one
+/// re-laid out (font size): forget what was painted and tagged, repaint
+/// from scratch (guessing the language again for a new document) and
+/// re-centre the caret line once layout caught up (typewriter).
+pub fn reset(new_document: bool) {
+    with_modes(|m| {
+        match m.ivars().state.try_borrow_mut() {
+            Ok(mut state) => {
+                state.repaint_all = true;
+                if new_document {
+                    state.language_sample = None;
+                }
+            }
+            Err(_) => m.ivars().repaint_next.set(true),
+        }
+        m.refresh(Viewport::LayOut);
+        DispatchQueue::main().exec_async(|| {
+            with_modes(|m| {
+                m.centre(false);
+            })
+        });
+    });
+}
+
+/// The current mode settings (self-checks; `None` before the controller
+/// exists).
+pub fn current_settings() -> Option<Settings> {
+    MODES.with(|cell| cell.get().map(|m| m.settings()))
+}
+
+/// The overlay colour at `offset`: `Some(true)` dimmed, `Some(false)`
+/// another override (a POS colour), `None` no override (self-checks).
+pub fn override_at(offset: usize) -> Option<bool> {
+    let modes = MODES.with(|cell| cell.get().cloned())?;
+    let view = modes.ivars().view.get()?;
+    let colour = view.overlay.colour_at(offset)?;
+    Some(std::ptr::eq(&*colour, view.overlay.dimmed()))
+}
+
+/// Switches the modes without persisting them (self-checks).
+pub fn apply_for_selftest(f: impl FnOnce(&mut Settings)) {
+    with_modes(|m| {
+        let mut s = m.settings();
+        f(&mut s);
+        m.apply(s, false);
+    });
+}
+
 /// View menu items for the modes (targets: the shared controller).
 pub fn view_menu_items(mtm: MainThreadMarker) -> Vec<Retained<NSMenuItem>> {
     let modes = shared(mtm);

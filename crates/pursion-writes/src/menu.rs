@@ -49,6 +49,7 @@ fn submenu(
         menu.addItem(item);
     }
     let top = NSMenuItem::new(mtm);
+    top.setTitle(&NSString::from_str(title));
     top.setSubmenu(Some(&menu));
     (top, menu)
 }
@@ -123,9 +124,11 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
     // font size, stats and full screen, which travel the responder chain to
     // `AppDelegate` (see view.rs).
     let cmd_ctrl = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
-    // ⌘+ is ⌘⇧= on most keyboards: a hidden-until-Shift alternate of ⌘=.
+    // ⌘+ is ⇧⌘= on most keyboards: a hidden item that still takes its
+    // key equivalent (the way AppKit adds ⌃⌘F next to Enter Full Screen).
     let bigger_alt = item_with_modifiers(mtm, "Bigger", sel!(fontBigger:), "+", cmd_shift);
-    bigger_alt.setAlternate(true);
+    bigger_alt.setHidden(true);
+    bigger_alt.setAllowsKeyEquivalentWhenHidden(true);
     let mut view_items = crate::overlay::view_menu_items(mtm);
     view_items.extend([
         sep(),

@@ -19,6 +19,8 @@ mod fonts;
 #[cfg(target_os = "macos")]
 mod fontsize;
 #[cfg(target_os = "macos")]
+mod integration_selftest;
+#[cfg(target_os = "macos")]
 mod layout;
 #[cfg(target_os = "macos")]
 mod library;
@@ -26,6 +28,8 @@ mod library;
 mod library_selftest;
 #[cfg(target_os = "macos")]
 mod menu;
+#[cfg(target_os = "macos")]
+mod menu_selftest;
 #[cfg(target_os = "macos")]
 mod overlay;
 #[cfg(target_os = "macos")]

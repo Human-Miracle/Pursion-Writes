@@ -74,6 +74,16 @@ Editing loop (main thread; `crates/pursion-writes/src/delegate.rs`):
 Preview (⌘R): `pursion_style::to_html(text)` -> fragment wrapped in a page
 with the preview CSS -> `WKWebView` (the only web view in the app).
 
+Switching notes (`AppDelegate::load`: library sidebar, Quick Open, Search,
+⌘-click on a wiki link, New, Open…): caret to the start and scroll to the
+top, text swapped and restyled, then `overlay::reset(true)` repaints the
+Focus / Syntax Highlight overlay from scratch (language guessed again) and
+re-centres the caret line; an open preview re-renders the new note from
+the top. Opening a search match closes the preview so the selected match
+shows in the editor. A font-size change (`set_font_size`) calls
+`overlay::reset(false)` after the restyle (new line height: repaint and
+re-centre).
+
 Library: `Vault::list()` -> sidebar (`NSOutlineView` built from `rel_path`).
 Quick switcher (⌘O): `FuzzyMatcher::match_list(query, rel_paths)` on the
 main thread (fast enough for thousands of paths). Full-text search (⌘⇧F):
@@ -119,7 +129,7 @@ One font family, one size. Weight is the only typographic variation.
 | Token | Value | Notes |
 |---|---|---|
 | Font family | iA Writer Quattro S (default), Duo S, Mono S | Bundled in `Contents/Resources/fonts` (lowercase everywhere: `crates/pursion-writes/resources/fonts`, `bundle.sh` copies `resources/` verbatim) with `OFL.txt`; registered via `ATSApplicationFontsPath = fonts` in the bundle, else at runtime with `CTFontManagerRegisterFontsForURL` (process scope) from `Resources/fonts`, `<exe dir>/resources/fonts`, or (debug builds only) the crate's `resources/fonts`; system monospaced font is the fallback. Credit (About panel only): "iA Writer fonts by Information Architects Inc., SIL Open Font License". |
-| Font size | 17 pt (⌘+ / ⌘- step 1 pt, range 12–28) | Headings same size, bold. |
+| Font size | 17 pt (⌘= or ⌘+ / ⌘− / ⌘0, step 1 pt, range 13–28) | Headings same size, bold. |
 | Measure | 64 characters | Body column width = 64 × advance of `0` in the body font; body column centered in the view. |
 | Gutter | width of `###### ` in the body font (≈ 69 pt at 17 pt) | Reserved left of the body column for hanging markers. Text container width = measure + gutter (fixed, not tracking the view); `textContainerInset.width` = side − gutter where side = centred margin, side ≥ gutter + 24 pt (the column shrinks below that). See `crates/pursion-writes/src/layout.rs`. |
 | Line height | 1.5 × font size | `NSParagraphStyle.lineHeightMultiple = 1.5`; paragraph spacing 0. |

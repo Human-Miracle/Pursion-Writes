@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
+use objc2::rc::Retained;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSScrollView, NSView};
+use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSView};
 use objc2_foundation::{NSDictionary, NSString, NSTimer};
 
 use crate::text_view::{PursionTextView, CARET_WIDTH};
@@ -63,12 +64,9 @@ fn capture(mtm: MainThreadMarker, path: &std::path::Path) {
         return;
     };
     write_png(&view, path);
-    log_caret(&view);
+    log_caret();
 }
 
-/// The caret is not in the bitmap, so report its geometry instead: the
-/// macOS 14+ `NSTextInsertionIndicator` frames (or that the legacy
-/// `drawInsertionPointInRect:` path is in use).
 /// Renders `view` to a PNG at `path`. Returns true when written.
 pub fn write_png(view: &NSView, path: &std::path::Path) -> bool {
     let bounds = view.bounds();
@@ -92,11 +90,14 @@ pub fn write_png(view: &NSView, path: &std::path::Path) -> bool {
     written
 }
 
-fn log_caret(content_view: &NSView) {
-    let text_view = content_view
-        .downcast_ref::<NSScrollView>()
-        .and_then(|scroll| scroll.documentView())
-        .and_then(|doc| doc.downcast::<PursionTextView>().ok());
+/// The caret is not in the bitmap, so report its geometry instead: the
+/// macOS 14+ `NSTextInsertionIndicator` frames (or that the legacy
+/// `drawInsertionPointInRect:` path is in use).
+fn log_caret() {
+    let mut text_view: Option<Retained<PursionTextView>> = None;
+    crate::delegate::with_app(|app| {
+        text_view = app.editor().map(|e| e.text_view.clone());
+    });
     let Some(text_view) = text_view else {
         return;
     };

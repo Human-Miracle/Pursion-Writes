@@ -373,6 +373,10 @@ pub struct Preview {
     visible: Cell<bool>,
     /// Editor scroll position (0..=1) to apply once the page has loaded.
     pending_fraction: Cell<f64>,
+    /// The Markdown last rendered, and whether its page finished loading
+    /// (self-checks).
+    source: RefCell<String>,
+    loaded: Cell<bool>,
 }
 
 impl Preview {
@@ -407,11 +411,19 @@ impl Preview {
             host: host.retain(),
             visible: Cell::new(false),
             pending_fraction: Cell::new(0.0),
+            source: RefCell::new(String::new()),
+            loaded: Cell::new(false),
         }
     }
 
     pub fn is_visible(&self) -> bool {
         self.visible.get()
+    }
+
+    /// The Markdown on the page and whether the page has loaded
+    /// (self-checks).
+    pub fn rendered(&self) -> (String, bool) {
+        (self.source.borrow().clone(), self.loaded.get())
     }
 
     /// ⌘R.
@@ -430,6 +442,8 @@ impl Preview {
         self.pending_fraction
             .set(editor_fraction(&editor.text_view, &self.host));
         let text = editor.text_view.string().to_string();
+        self.loaded.set(false);
+        self.source.replace(text.clone());
         // Images and links resolve relative to the document's folder.
         let folder = app
             .document_path()
@@ -460,6 +474,7 @@ impl Preview {
         if !self.visible.get() {
             return;
         }
+        self.loaded.set(true);
         self.web_view.setHidden(false);
         if let Some(window) = app.window() {
             window.makeFirstResponder(Some(&self.web_view));
@@ -499,6 +514,19 @@ impl Preview {
         unsafe {
             self.web_view
                 .evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&block));
+        }
+        self.web_view.setHidden(true);
+        if let (Some(window), Some(editor)) = (app.window(), app.editor()) {
+            window.makeFirstResponder(Some(&editor.text_view));
+        }
+    }
+
+    /// Back to the editor without carrying the preview's scroll position
+    /// over (the caller is about to show a specific place, e.g. a search
+    /// match).
+    pub fn dismiss(&self, app: &AppDelegate) {
+        if !self.visible.replace(false) {
+            return;
         }
         self.web_view.setHidden(true);
         if let (Some(window), Some(editor)) = (app.window(), app.editor()) {

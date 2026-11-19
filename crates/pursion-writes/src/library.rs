@@ -417,6 +417,7 @@ pub fn go_menu(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
         cmd_shift,
     ));
     let top = NSMenuItem::new(mtm);
+    top.setTitle(&NSString::from_str("Go"));
     top.setSubmenu(Some(&menu));
     top
 }
@@ -953,6 +954,10 @@ pub fn open_note(app: &AppDelegate, path: &Path, select: Option<Utf16Range>) -> 
     }
     if let (Some(editor), Some(window)) = (app.editor(), app.window()) {
         if let Some(range) = select {
+            // A search match is shown in the editor, not the preview.
+            if let Some(preview) = app.preview() {
+                preview.dismiss(app);
+            }
             let len = editor.text_view.string().length();
             let start = range.start.min(len);
             let end = range.end.min(len).max(start);

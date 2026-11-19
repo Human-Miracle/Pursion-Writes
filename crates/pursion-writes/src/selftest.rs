@@ -53,6 +53,7 @@ pub fn schedule_from_env() {
         return;
     }
     ANSWERS.with(|a| *a.borrow_mut() = Some(VecDeque::new()));
+    after(0.1, || with_app(crate::menu_selftest::check_menu));
     after(0.4, || with_app(edit_step));
     after(0.7, || with_app(undo_step));
     after(0.9, || with_app(desync_step));

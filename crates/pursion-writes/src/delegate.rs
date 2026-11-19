@@ -455,6 +455,7 @@ impl AppDelegate {
         crate::snapshot::schedule_from_env();
         crate::library::schedule_from_env();
         crate::selftest::schedule_from_env();
+        crate::integration_selftest::schedule_from_env();
     }
 
     /// Re-applies the editor insets whenever the clip view (the visible
@@ -532,10 +533,23 @@ impl AppDelegate {
         }
     }
 
-    /// Makes `doc` the open document.
+    /// Makes `doc` the open document: caret at the start, scrolled to the
+    /// top, writing-mode overlays repainted from scratch, and the preview
+    /// (if it is up) showing the new text.
     pub fn load(&self, doc: Document) {
         *self.ivars().session.borrow_mut() = Some(Session::new(doc));
+        if let Some(editor) = self.editor() {
+            // Before the text swap, so the preview renders from the top.
+            editor.text_view.setSelectedRange(NSRange::new(0, 0));
+            editor.clip_view().scrollToPoint(NSPoint::ZERO);
+        }
         self.show_document_text();
+        if let Some(editor) = self.editor() {
+            editor
+                .scroll_view
+                .reflectScrolledClipView(&editor.clip_view());
+        }
+        crate::overlay::reset(true);
         crate::library::on_document_loaded(self);
     }
 

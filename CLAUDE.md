@@ -113,6 +113,21 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   Quick Open, search and New against the library (use a scratch copy).
   Shortcuts: ⌘N New, ⌥⌘O Open Folder as Library…, ⌘O Quick Open, ⌘⇧F Search,
   ⌘⇧L sidebar. The last library is stored in `pursion.libraryPath`.
+- Integration harness: `PURSION_INTEGRATION_SELFTEST=1` with
+  `PURSION_LIBRARY=<scratch copy>` checks the menu bar against the shared
+  shortcut map (`menu_selftest.rs`: dump, duplicates, missing/unmapped
+  shortcuts, handlers, synthesized ⌘=/⌘+/⌘−/⌘0/⌘D/⌘T key events), then
+  switches notes via library, Quick Open and Search with Focus / Syntax
+  Highlight / Preview on, changes the font size with Focus on and checks
+  the Focus/Typewriter interplay (`integration:` and `menu-selftest:`
+  lines, `FAIL` = failure; it writes and removes `int-*.md`, then quits).
+  `PURSION_SELFTEST=1` also runs the menu dump check.
+- Shortcut map (keep it in sync with `menu_selftest::SHORTCUTS`): File: New
+  ⌘N, Open… ⇧⌘O, Open Folder as Library… ⌥⌘O, Save ⌘S, Close ⌘W. Edit:
+  Find… ⌘F. View: Focus Mode ⌘D (Focus On: Sentence / Paragraph),
+  Typewriter Mode ⌘T, Syntax Highlight submenu, Preview ⌘R, Bigger ⌘= / ⌘+,
+  Smaller ⌘−, Actual Size ⌘0, Show Stats ⌥⌘I, Enter Full Screen ⌃⌘F. Go:
+  Quick Open ⌘O, Search in Library ⇧⌘F, Toggle Library Sidebar ⇧⌘L.
 - Startup logs on stderr report the body font and `TextKit 2`. Never call
   `-[NSTextView layoutManager]`: it silently drops the view to TextKit 1.
 
