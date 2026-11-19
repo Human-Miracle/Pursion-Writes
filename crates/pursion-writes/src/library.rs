@@ -1,0 +1,1197 @@
+//! Library mode: a folder of notes shown in a sidebar next to the editor.
+//!
+//! * the window's content view becomes a container holding the sidebar and
+//!   the editor; ⌘⇧L slides the sidebar in and out;
+//! * `pursion_core::Vault` lists the notes (folders first, then notes, both
+//!   sorted by name) and a recursive `VaultWatcher` keeps the listing live:
+//!   events are coalesced on a background thread, the folder is re-listed
+//!   there and the result is diffed on the main thread, which also feeds the
+//!   `IndexWorker` (changed files are read on a background thread);
+//! * File > Open Folder as Library… remembers the folder in
+//!   `NSUserDefaults` (`pursion.libraryPath`) and reopens it at launch;
+//! * ⌘-click on `[[wiki links]]` opens (or creates) the target note.
+//!
+//! The state lives in main-thread thread-locals so the shared files
+//! (`delegate.rs`, `menu.rs`, `text_view.rs`) only need small hooks. Menu
+//! items target [`Controller`] directly instead of travelling the
+//! responder chain to the app delegate.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSAnimationContext, NSAutoresizingMaskOptions, NSButton, NSModalResponseOK, NSOpenPanel,
+    NSScrollView, NSScrollerStyle, NSTextField, NSView, NSWindow,
+};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString, NSURL,
+};
+use pursion_core::{CoreError, Document, RecursiveMode, Utf16Range, Vault, VaultEntry, VaultWatcher};
+use pursion_search::links::parse_links;
+use pursion_search::{IndexRequest, IndexWorker, Link, LinkTarget};
+
+use crate::delegate::{with_app, AppDelegate, Prompt};
+use crate::palette::{
+    runs, styled, BoxKind, BoxView, Faces, FlippedClipView, PaletteColors, Row, RowList, RowStyle,
+};
+use crate::theme::Theme;
+use crate::APP_NAME;
+
+/// `NSUserDefaults` keys (all app keys share the `pursion.` prefix).
+const DEFAULTS_LIBRARY: &str = "pursion.libraryPath";
+const DEFAULTS_SIDEBAR: &str = "pursion.sidebarVisible";
+/// Env var that opens a library at launch without remembering it (tests).
+pub const ENV_LIBRARY: &str = "PURSION_LIBRARY";
+
+const SIDEBAR_WIDTH: f64 = 260.0;
+const SIDEBAR_FONT_SIZE: f64 = 14.0;
+const SIDEBAR_ROW_HEIGHT: f64 = 28.0;
+const SIDEBAR_HEADER_HEIGHT: f64 = 44.0;
+const SLIDE_SECONDS: f64 = 0.2;
+/// Below this window width the sidebar starts hidden (design token).
+const SIDEBAR_AUTO_HIDE_BELOW: f64 = 900.0;
+/// Indent per folder level (points).
+const INDENT: f64 = 14.0;
+/// Quiet period after the last file event before the folder is re-listed.
+const SYNC_DELAY: Duration = Duration::from_millis(200);
+
+// ----- Pure helpers -------------------------------------------------------------
+
+/// What a sidebar row stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowKind {
+    /// A folder, by path relative to the library root.
+    Folder(PathBuf),
+    /// A note, by absolute path.
+    Note(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeRow {
+    pub kind: RowKind,
+    pub name: String,
+    pub depth: usize,
+}
+
+/// Flattens `entries` into the visible sidebar rows: at each level folders
+/// first, then notes, both sorted by name (case-insensitive). A folder's
+/// children are listed only when its relative path is in `expanded`.
+pub fn build_rows(entries: &[VaultEntry], expanded: &HashSet<PathBuf>) -> Vec<TreeRow> {
+    #[derive(Default)]
+    struct Dir<'a> {
+        folders: BTreeSet<(String, String)>,
+        notes: Vec<&'a VaultEntry>,
+    }
+    let mut dirs: HashMap<PathBuf, Dir> = HashMap::new();
+    for entry in entries {
+        let parent = entry.rel_path.parent().unwrap_or(Path::new("")).to_path_buf();
+        dirs.entry(parent.clone()).or_default().notes.push(entry);
+        // Register every ancestor folder in its parent.
+        let mut dir = parent;
+        while let Some(up) = dir.parent().map(Path::to_path_buf) {
+            let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                break;
+            };
+            dirs.entry(up.clone())
+                .or_default()
+                .folders
+                .insert((name.to_lowercase(), name));
+            dir = up;
+        }
+    }
+    fn emit(
+        dir: &Path,
+        depth: usize,
+        dirs: &HashMap<PathBuf, Dir>,
+        expanded: &HashSet<PathBuf>,
+        out: &mut Vec<TreeRow>,
+    ) {
+        let Some(node) = dirs.get(dir) else {
+            return;
+        };
+        for (_, name) in &node.folders {
+            let rel = dir.join(name);
+            out.push(TreeRow {
+                kind: RowKind::Folder(rel.clone()),
+                name: name.clone(),
+                depth,
+            });
+            if expanded.contains(&rel) {
+                emit(&rel, depth + 1, dirs, expanded, out);
+            }
+        }
+        let mut notes: Vec<&&VaultEntry> = node.notes.iter().collect();
+        notes.sort_by_key(|e| (e.title.to_lowercase(), e.title.clone()));
+        for entry in notes {
+            out.push(TreeRow {
+                kind: RowKind::Note(entry.path.clone()),
+                name: entry.title.clone(),
+                depth,
+            });
+        }
+    }
+    let mut out = Vec::new();
+    emit(Path::new(""), 0, &dirs, expanded, &mut out);
+    out
+}
+
+/// Strips a Markdown extension from a wiki-link name.
+fn strip_note_extension(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    for ext in [".markdown", ".md"] {
+        if lower.ends_with(ext) {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
+
+/// The note a `[[name]]` link points at: matched by title (file stem) or,
+/// when `name` has a `/`, by relative path without extension; case-insensitive.
+/// Among several matches the one in `near`'s folder wins, then the one
+/// closest to the root.
+pub fn resolve_wiki<'a>(
+    entries: &'a [VaultEntry],
+    name: &str,
+    near: Option<&Path>,
+) -> Option<&'a VaultEntry> {
+    let wanted = strip_note_extension(name.trim()).trim_matches('/').to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let by_path = wanted.contains('/');
+    let near_dir = near.and_then(Path::parent);
+    entries
+        .iter()
+        .filter(|e| {
+            if by_path {
+                let rel = e.rel_path.with_extension("");
+                rel.to_string_lossy().to_lowercase() == wanted
+            } else {
+                e.title.to_lowercase() == wanted
+            }
+        })
+        .min_by_key(|e| {
+            (
+                near_dir.is_none_or(|dir| e.path.parent() != Some(dir)),
+                e.rel_path.components().count(),
+            )
+        })
+}
+
+/// The link whose source text covers UTF-16 offset `index` (ends count, so
+/// a click just after `]]` still hits).
+pub fn link_at(text: &str, index: usize) -> Option<Link> {
+    parse_links(text)
+        .into_iter()
+        .find(|link| link.range.start <= index && index <= link.range.end)
+}
+
+/// `Untitled.md`, or `Untitled 2.md`, … — the first name not taken in `dir`.
+pub fn unique_untitled(dir: &Path) -> String {
+    let first = "Untitled.md".to_owned();
+    if !dir.join(&first).exists() {
+        return first;
+    }
+    (2..)
+        .map(|n| format!("Untitled {n}.md"))
+        .find(|name| !dir.join(name).exists())
+        .unwrap_or_default()
+}
+
+/// Entries added, changed (modified time or size) and removed between two
+/// listings of the same vault.
+pub fn diff_entries(old: &[VaultEntry], new: &[VaultEntry]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let before: HashMap<&Path, (Option<std::time::SystemTime>, u64)> = old
+        .iter()
+        .map(|e| (e.path.as_path(), (e.modified, e.len)))
+        .collect();
+    let after: HashSet<&Path> = new.iter().map(|e| e.path.as_path()).collect();
+    let changed = new
+        .iter()
+        .filter(|e| before.get(e.path.as_path()) != Some(&(e.modified, e.len)))
+        .map(|e| e.path.clone())
+        .collect();
+    let removed = old
+        .iter()
+        .filter(|e| !after.contains(e.path.as_path()))
+        .map(|e| e.path.clone())
+        .collect();
+    (changed, removed)
+}
+
+// ----- State ----------------------------------------------------------------------
+
+struct Library {
+    vault: Vault,
+    entries: Vec<VaultEntry>,
+    expanded: HashSet<PathBuf>,
+    rows: Vec<TreeRow>,
+    /// Canonical path of the open document, if it is a note of this library.
+    current: Option<PathBuf>,
+    /// Folder (absolute) a new note is saved into: the last opened note's.
+    last_dir: PathBuf,
+    worker: Arc<IndexWorker>,
+    _watcher: Option<VaultWatcher>,
+}
+
+thread_local! {
+    static LIB: RefCell<Option<Library>> = const { RefCell::new(None) };
+    static CHROME: RefCell<Option<Rc<Chrome>>> = const { RefCell::new(None) };
+    static CONTROLLER: RefCell<Option<Retained<Controller>>> = const { RefCell::new(None) };
+    static COLORS: RefCell<Option<PaletteColors>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the library state, if a library is open and not busy.
+fn with_lib<R>(f: impl FnOnce(&mut Library) -> R) -> Option<R> {
+    LIB.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        guard.as_mut().map(f)
+    })
+}
+
+fn chrome() -> Option<Rc<Chrome>> {
+    CHROME.with(|c| c.borrow().clone())
+}
+
+/// Palette colours (set when the window chrome is installed).
+pub fn palette_colors() -> Option<PaletteColors> {
+    COLORS.with(|c| c.borrow().clone())
+}
+
+/// All notes of the open library (for the quick switcher).
+pub fn entries_snapshot() -> Option<Vec<VaultEntry>> {
+    with_lib(|lib| lib.entries.clone())
+}
+
+/// The shared index worker of the open library.
+pub fn index_worker() -> Option<Arc<IndexWorker>> {
+    with_lib(|lib| Arc::clone(&lib.worker))
+}
+
+pub fn library_root() -> Option<PathBuf> {
+    with_lib(|lib| lib.vault.root().to_path_buf())
+}
+
+// ----- Menu actions ------------------------------------------------------------------
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements; no `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PursionLibraryController"]
+    pub struct Controller;
+
+    // SAFETY: NSObjectProtocol has no safety requirements.
+    unsafe impl NSObjectProtocol for Controller {}
+
+    impl Controller {
+        // SAFETY: action-method signature `-(void)x:(id)sender`.
+        #[unsafe(method(newNote:))]
+        fn new_note_action(&self, _sender: Option<&AnyObject>) {
+            with_app(new_note);
+        }
+
+        // SAFETY: action-method signature, as above.
+        #[unsafe(method(openLibrary:))]
+        fn open_library_action(&self, _sender: Option<&AnyObject>) {
+            with_app(open_library_dialog);
+        }
+
+        // SAFETY: action-method signature, as above.
+        #[unsafe(method(quickOpen:))]
+        fn quick_open_action(&self, _sender: Option<&AnyObject>) {
+            with_app(crate::switcher::show);
+        }
+
+        // SAFETY: action-method signature, as above.
+        #[unsafe(method(searchLibrary:))]
+        fn search_library_action(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| crate::search_panel::show(app, None));
+        }
+
+        // SAFETY: action-method signature, as above.
+        #[unsafe(method(toggleSidebar:))]
+        fn toggle_sidebar_action(&self, _sender: Option<&AnyObject>) {
+            with_app(toggle_sidebar);
+        }
+    }
+);
+
+/// The menu-action target (created on first use, lives for the process).
+pub fn controller(mtm: MainThreadMarker) -> Retained<Controller> {
+    CONTROLLER.with(|cell| {
+        cell.borrow_mut()
+            .get_or_insert_with(|| {
+                // SAFETY: `-[NSObject init]` on a freshly allocated instance.
+                unsafe { msg_send![Controller::alloc(mtm), init] }
+            })
+            .clone()
+    })
+}
+
+// ----- Window chrome --------------------------------------------------------------------
+
+struct Chrome {
+    container: Retained<NSView>,
+    sidebar: Retained<BoxView>,
+    editor: Retained<NSScrollView>,
+    list: Retained<RowList>,
+    title: Retained<NSTextField>,
+    faces: Faces,
+    colors: PaletteColors,
+    visible: Cell<bool>,
+}
+
+impl Chrome {
+    fn frames(&self, visible: bool) -> (NSRect, NSRect) {
+        let bounds = self.container.bounds();
+        let width = SIDEBAR_WIDTH.min(bounds.size.width);
+        let shown = if visible { 0.0 } else { -width };
+        let editor_x = if visible { width } else { 0.0 };
+        (
+            NSRect::new(NSPoint::new(shown, 0.0), NSSize::new(width, bounds.size.height)),
+            NSRect::new(
+                NSPoint::new(editor_x, 0.0),
+                NSSize::new(bounds.size.width - editor_x, bounds.size.height),
+            ),
+        )
+    }
+
+    /// Slides the sidebar in or out (or jumps, without `animate`).
+    fn set_visible(&self, visible: bool, animate: bool) {
+        self.visible.set(visible);
+        let (sidebar, editor) = self.frames(visible);
+        if animate {
+            NSAnimationContext::beginGrouping();
+            NSAnimationContext::currentContext().setDuration(SLIDE_SECONDS);
+            self.sidebar.animator().setFrame(sidebar);
+            self.editor.animator().setFrame(editor);
+            NSAnimationContext::endGrouping();
+        } else {
+            self.sidebar.setFrame(sidebar);
+            self.editor.setFrame(editor);
+        }
+    }
+}
+
+/// Replaces the window's content view (the editor's scroll view) with a
+/// container holding the sidebar (hidden for now) and the editor.
+pub fn install_chrome(mtm: MainThreadMarker, window: &NSWindow, editor: &NSScrollView, theme: &Theme) {
+    let colors = PaletteColors {
+        background: theme.background.clone(),
+        text: theme.text.clone(),
+        dim: theme.text.colorWithAlphaComponent(0.55),
+        line: theme.syntax.clone(),
+        caret: theme.caret.clone(),
+        selection: theme.selection.clone(),
+    };
+    COLORS.with(|c| *c.borrow_mut() = Some(colors.clone()));
+
+    let frame = editor.frame();
+    let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    let height = frame.size.height;
+    let sidebar_frame = NSRect::new(
+        NSPoint::new(-SIDEBAR_WIDTH, 0.0),
+        NSSize::new(SIDEBAR_WIDTH, height),
+    );
+    let sidebar = BoxView::new(
+        mtm,
+        sidebar_frame,
+        BoxKind::RightEdge,
+        colors.line.colorWithAlphaComponent(0.10),
+        colors.line.colorWithAlphaComponent(0.45),
+    );
+    sidebar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+
+    let faces = Faces::new(SIDEBAR_FONT_SIZE);
+    let controller = controller(mtm);
+
+    let title = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    title.setFont(Some(&faces.bold));
+    title.setTextColor(Some(&colors.dim));
+    title.setFrame(NSRect::new(
+        NSPoint::new(16.0, height - 34.0),
+        NSSize::new(SIDEBAR_WIDTH - 64.0, 18.0),
+    ));
+    title.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+    sidebar.addSubview(&title);
+
+    let plus = NSButton::buttonWithTitle_target_action(
+        &NSString::from_str("+"),
+        Some(&*controller),
+        Some(sel!(newNote:)),
+        mtm,
+    );
+    plus.setBordered(false);
+    plus.setToolTip(Some(&NSString::from_str("New Note (⌘N)")));
+    plus.setFrame(NSRect::new(
+        NSPoint::new(SIDEBAR_WIDTH - 44.0, height - 40.0),
+        NSSize::new(30.0, 26.0),
+    ));
+    plus.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewMinYMargin | NSAutoresizingMaskOptions::ViewMinXMargin,
+    );
+    sidebar.addSubview(&plus);
+
+    let list = RowList::new(
+        mtm,
+        NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(SIDEBAR_WIDTH - 1.0, SIDEBAR_ROW_HEIGHT),
+        ),
+        RowStyle::SingleLine,
+        SIDEBAR_ROW_HEIGHT,
+        colors.selection.clone(),
+    );
+    list.set_glyph_column(true);
+    list.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    list.set_on_click(|index, _clicks| with_app(|app| sidebar_click(app, index)));
+
+    let scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(SIDEBAR_WIDTH - 1.0, height - SIDEBAR_HEADER_HEIGHT),
+        ),
+    );
+    scroll.setContentView(&FlippedClipView::new(mtm));
+    scroll.setHasVerticalScroller(true);
+    scroll.setAutohidesScrollers(true);
+    scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+    scroll.setDrawsBackground(false);
+    scroll.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    scroll.setDocumentView(Some(&list));
+    sidebar.addSubview(&scroll);
+
+    editor.setFrame(NSRect::new(NSPoint::ZERO, frame.size));
+    container.addSubview(&sidebar);
+    container.addSubview(editor);
+    window.setContentView(Some(&container));
+
+    let chrome = Chrome {
+        container,
+        sidebar,
+        editor: editor.retain(),
+        list,
+        title,
+        faces,
+        colors,
+        visible: Cell::new(false),
+    };
+    CHROME.with(|c| *c.borrow_mut() = Some(Rc::new(chrome)));
+}
+
+/// Writes `value` under `key` in the standard defaults.
+fn defaults_set_bool(key: &str, value: bool) {
+    objc2_foundation::NSUserDefaults::standardUserDefaults()
+        .setBool_forKey(value, &NSString::from_str(key));
+}
+
+fn defaults_bool(key: &str) -> Option<bool> {
+    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str(key);
+    defaults.objectForKey(&key).map(|_| defaults.boolForKey(&key))
+}
+
+fn defaults_string(key: &str) -> Option<String> {
+    objc2_foundation::NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str(key))
+        .map(|s| s.to_string())
+}
+
+fn defaults_set_string(key: &str, value: &str) {
+    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+    let value = NSString::from_str(value);
+    // SAFETY: an NSString is a valid property-list value.
+    unsafe { defaults.setObject_forKey(Some(&value), &NSString::from_str(key)) };
+}
+
+// ----- Sidebar ---------------------------------------------------------------------------
+
+/// Redraws the sidebar rows from the library state.
+fn rebuild_sidebar() {
+    let Some(chrome) = chrome() else {
+        return;
+    };
+    let Some((rows, expanded, current, name, empty)) = with_lib(|lib| {
+        lib.rows = build_rows(&lib.entries, &lib.expanded);
+        (
+            lib.rows.clone(),
+            lib.expanded.clone(),
+            lib.current.clone(),
+            lib.vault
+                .root()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            lib.entries.is_empty(),
+        )
+    }) else {
+        return;
+    };
+    chrome.title.setStringValue(&NSString::from_str(&name));
+    let colors = &chrome.colors;
+    let mut selected = None;
+    let mut view_rows: Vec<Row> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let (glyph, hl) = match &row.kind {
+                RowKind::Folder(rel) => {
+                    let open = expanded.contains(rel);
+                    (
+                        Some(styled(
+                            if open { "▾" } else { "▸" },
+                            &chrome.faces,
+                            &colors.dim,
+                            &colors.dim,
+                            &[],
+                        )),
+                        runs(&[]),
+                    )
+                }
+                RowKind::Note(path) => {
+                    if current.as_deref() == Some(path.as_path()) {
+                        selected = Some(i);
+                    }
+                    (None, runs(&[]))
+                }
+            };
+            Row {
+                indent: row.depth as f64 * INDENT,
+                glyph,
+                primary: styled(&row.name, &chrome.faces, &colors.text, &colors.text, &hl),
+                secondary: None,
+            }
+        })
+        .collect();
+    if empty {
+        view_rows.push(Row {
+            indent: 0.0,
+            glyph: None,
+            primary: styled("No notes yet. ⌘N starts one.", &chrome.faces, &colors.dim, &colors.dim, &[]),
+            secondary: None,
+        });
+    }
+    let height = view_rows.len() as f64 * SIDEBAR_ROW_HEIGHT;
+    chrome.list.set_rows(view_rows, selected);
+    let width = chrome.list.frame().size.width;
+    chrome.list.setFrameSize(NSSize::new(width, height));
+    if let Some(i) = selected {
+        chrome.list.reveal(i);
+    }
+}
+
+fn sidebar_click(app: &AppDelegate, index: usize) {
+    let Some(row) = with_lib(|lib| lib.rows.get(index).cloned()).flatten() else {
+        return;
+    };
+    match row.kind {
+        RowKind::Folder(rel) => {
+            with_lib(|lib| {
+                if !lib.expanded.remove(&rel) {
+                    lib.expanded.insert(rel);
+                }
+            });
+            rebuild_sidebar();
+        }
+        RowKind::Note(path) => {
+            open_note(app, &path, None);
+        }
+    }
+}
+
+// ----- Opening a library ----------------------------------------------------------------
+
+/// File > Open Folder as Library…
+pub fn open_library_dialog(app: &AppDelegate) {
+    let panel = NSOpenPanel::openPanel(app.mtm());
+    panel.setCanChooseDirectories(true);
+    panel.setCanChooseFiles(false);
+    panel.setCanCreateDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    panel.setMessage(&NSString::from_str("Choose a folder of notes to open as a library."));
+    panel.setPrompt(&NSString::from_str("Open Library"));
+    let path = app.run_modal(|| {
+        (panel.runModal() == NSModalResponseOK)
+            .then(|| panel.URLs().firstObject().and_then(|url| url.path()))
+            .flatten()
+    });
+    if let Some(path) = path {
+        open_library(app, Path::new(&path.to_string()), true, true);
+    }
+}
+
+/// Opens `path` as the library: lists it, starts watching and indexing,
+/// fills the sidebar and (with `show`) slides it in. `remember` stores it
+/// as the folder to reopen at launch.
+pub fn open_library(app: &AppDelegate, path: &Path, remember: bool, show: bool) -> bool {
+    let vault = match Vault::open(path) {
+        Ok(vault) => vault,
+        Err(err) => {
+            eprintln!("{APP_NAME}: cannot open library {}: {err}", path.display());
+            return false;
+        }
+    };
+    let entries = match vault.list() {
+        Ok(entries) => entries,
+        Err(err) => {
+            app.alert(
+                &format!("“{}” could not be opened as a library.", path.display()),
+                &err.to_string(),
+                &["OK"],
+                0,
+            );
+            return false;
+        }
+    };
+    let worker = match IndexWorker::spawn() {
+        Ok(worker) => Arc::new(worker),
+        Err(err) => {
+            eprintln!("{APP_NAME}: index thread failed to start: {err}");
+            return false;
+        }
+    };
+    index_files(&worker, entries.iter().map(|e| e.path.clone()).collect());
+    let watcher = start_watcher(&vault);
+    eprintln!(
+        "{APP_NAME}: library {} ({} notes)",
+        vault.root().display(),
+        entries.len()
+    );
+    if remember {
+        defaults_set_string(DEFAULTS_LIBRARY, &vault.root().to_string_lossy());
+    }
+    let last_dir = vault.root().to_path_buf();
+    // Replaces (and so stops watching / indexing) any previous library.
+    let previous = LIB.with(|cell| {
+        cell.replace(Some(Library {
+            vault,
+            entries,
+            expanded: HashSet::new(),
+            rows: Vec::new(),
+            current: None,
+            last_dir,
+            worker,
+            _watcher: watcher,
+        }))
+    });
+    drop(previous);
+    on_document_loaded(app);
+    rebuild_sidebar();
+    if show {
+        if let Some(chrome) = chrome() {
+            chrome.set_visible(true, true);
+            if remember {
+                defaults_set_bool(DEFAULTS_SIDEBAR, true);
+            }
+        }
+    }
+    true
+}
+
+/// Reads `paths` on a background thread and feeds them to the index.
+fn index_files(worker: &Arc<IndexWorker>, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let worker = Arc::clone(worker);
+    let spawned = std::thread::Builder::new()
+        .name("pursion-indexer".into())
+        .spawn(move || {
+            for path in paths {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    worker.send(IndexRequest::Upsert { path, text });
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        eprintln!("{APP_NAME}: could not start the indexer thread: {err}");
+    }
+}
+
+/// Watches the whole vault. A burst of events becomes one background
+/// re-listing, whose result the main thread diffs ([`apply_listing`]).
+fn start_watcher(vault: &Vault) -> Option<VaultWatcher> {
+    let queued = Arc::new(AtomicBool::new(false));
+    let listing_vault = vault.clone();
+    let on_event = move |_event| {
+        if queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let queued = Arc::clone(&queued);
+        let vault = listing_vault.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(SYNC_DELAY);
+            // Events during the listing start the next round.
+            queued.store(false, Ordering::Release);
+            match vault.list() {
+                Ok(list) => {
+                    let root = vault.root().to_path_buf();
+                    DispatchQueue::main().exec_async(move || {
+                        with_app(|app| apply_listing(app, &root, list));
+                    });
+                }
+                Err(err) => eprintln!("{APP_NAME}: library re-listing failed: {err}"),
+            }
+        });
+    };
+    match VaultWatcher::start(vault.root(), RecursiveMode::Recursive, on_event) {
+        Ok(watcher) => Some(watcher),
+        Err(err) => {
+            eprintln!("{APP_NAME}: not watching {}: {err}", vault.root().display());
+            None
+        }
+    }
+}
+
+/// A fresh listing of the library arrived (main thread): update the sidebar
+/// and the index with whatever changed.
+pub fn apply_listing(app: &AppDelegate, root: &Path, list: Vec<VaultEntry>) {
+    let change = with_lib(|lib| {
+        if lib.vault.root() != root {
+            return None;
+        }
+        let (changed, removed) = diff_entries(&lib.entries, &list);
+        if changed.is_empty() && removed.is_empty() {
+            return None;
+        }
+        lib.entries = list;
+        Some((changed, removed, Arc::clone(&lib.worker)))
+    })
+    .flatten();
+    let Some((changed, removed, worker)) = change else {
+        return;
+    };
+    for path in removed {
+        worker.send(IndexRequest::Remove { path });
+    }
+    index_files(&worker, changed);
+    rebuild_sidebar();
+    // The open note may have just been created or renamed into the library.
+    on_document_loaded(app);
+}
+
+// ----- Hooks from the app delegate -----------------------------------------------------------
+
+/// The open document changed (loaded, opened, new): highlight its row,
+/// reveal it and remember its folder for new notes.
+pub fn on_document_loaded(app: &AppDelegate) {
+    let current = app
+        .document_path()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let changed = with_lib(|lib| {
+        let inside = current.as_ref().filter(|p| lib.vault.contains(p));
+        if let Some(path) = inside {
+            if let Some(dir) = path.parent() {
+                lib.last_dir = dir.to_path_buf();
+                // Expand the folders leading to the note.
+                if let Ok(rel) = dir.strip_prefix(lib.vault.root()) {
+                    let mut acc = PathBuf::new();
+                    for part in rel.components() {
+                        acc.push(part);
+                        lib.expanded.insert(acc.clone());
+                    }
+                }
+            }
+        }
+        let new = inside.cloned();
+        let changed = lib.current != new;
+        lib.current = new;
+        changed
+    });
+    if changed == Some(true) {
+        rebuild_sidebar();
+    }
+}
+
+/// The document was saved: keep the index current (a new file also shows up
+/// through the watcher).
+pub fn on_saved(app: &AppDelegate) {
+    let (Some(path), Some(text)) = (app.document_path(), app.document_text()) else {
+        return;
+    };
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return;
+    };
+    with_lib(|lib| {
+        if lib.vault.contains(&path) {
+            lib.worker.send(IndexRequest::Upsert { path, text });
+        }
+    });
+}
+
+/// Where and under which name the first save of an untitled note goes.
+pub fn save_panel_defaults() -> Option<(PathBuf, String)> {
+    with_lib(|lib| (lib.last_dir.clone(), unique_untitled(&lib.last_dir)))
+}
+
+// ----- Commands ---------------------------------------------------------------------------------
+
+/// Opens `path` as the document and, with `select`, selects that range
+/// (UTF-16, clamped) and scrolls to it. Focus goes to the editor.
+pub fn open_note(app: &AppDelegate, path: &Path, select: Option<Utf16Range>) -> bool {
+    if !app.open_path(path) {
+        return false;
+    }
+    if let (Some(editor), Some(window)) = (app.editor(), app.window()) {
+        if let Some(range) = select {
+            let len = editor.text_view.string().length();
+            let start = range.start.min(len);
+            let end = range.end.min(len).max(start);
+            let selection = NSRange::new(start, end - start);
+            editor.text_view.setSelectedRange(selection);
+            editor.text_view.scrollRangeToVisible(selection);
+            editor.text_view.showFindIndicatorForRange(selection);
+        }
+        window.makeFirstResponder(Some(&editor.text_view));
+    }
+    true
+}
+
+/// File > New: an untitled note, saved into the library on first save.
+pub fn new_note(app: &AppDelegate) {
+    if !app.confirm_replace() {
+        return;
+    }
+    app.load(Document::new_untitled());
+    if let (Some(editor), Some(window)) = (app.editor(), app.window()) {
+        window.makeFirstResponder(Some(&editor.text_view));
+    }
+}
+
+/// ⌘⇧L. Without a library it offers to pick one.
+pub fn toggle_sidebar(app: &AppDelegate) {
+    if library_root().is_none() {
+        open_library_dialog(app);
+        return;
+    }
+    if let Some(chrome) = chrome() {
+        let show = !chrome.visible.get();
+        chrome.set_visible(show, true);
+        defaults_set_bool(DEFAULTS_SIDEBAR, show);
+    }
+}
+
+pub fn sidebar_visible() -> bool {
+    chrome().is_some_and(|c| c.visible.get())
+}
+
+/// ⌘-click at UTF-16 `index` of the editor text. Returns true when it hit
+/// a link (which has been followed), so the click is not also an edit.
+pub fn command_click(index: usize) -> bool {
+    let handled = Cell::new(false);
+    with_app(|app| handled.set(follow_link_at(app, index)));
+    handled.get()
+}
+
+fn follow_link_at(app: &AppDelegate, index: usize) -> bool {
+    let (Some(text), Some(link)) = (
+        app.document_text(),
+        app.document_text().and_then(|t| link_at(&t, index)),
+    ) else {
+        return false;
+    };
+    let _ = text;
+    let current = app
+        .document_path()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    match &link.target {
+        LinkTarget::Wiki(name) => follow_wiki(app, name, current.as_deref()),
+        LinkTarget::Path(rel) => {
+            let Some(dir) = current.as_deref().and_then(Path::parent) else {
+                return false;
+            };
+            let mut target = dir.join(rel);
+            if target.extension().is_none() {
+                target.set_extension("md");
+            }
+            match std::fs::canonicalize(&target) {
+                Ok(path) if Vault::is_note_path(&path) => open_note(app, &path, None),
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Opens the note `[[name]]` refers to, creating it when missing.
+fn follow_wiki(app: &AppDelegate, name: &str, current: Option<&Path>) -> bool {
+    let found = with_lib(|lib| resolve_wiki(&lib.entries, name, current).map(|e| e.path.clone()))
+        .flatten();
+    if let Some(path) = found {
+        return open_note(app, &path, None);
+    }
+    // Missing: create it next to the linking note (or at the root).
+    let created = with_lib(|lib| {
+        let name = strip_note_extension(name.trim()).trim_matches('/').to_owned();
+        let (dir_part, title) = match name.rsplit_once('/') {
+            Some((dir, title)) => (PathBuf::from(dir), title.to_owned()),
+            None => {
+                let near = current
+                    .and_then(Path::parent)
+                    .and_then(|d| d.strip_prefix(lib.vault.root()).ok())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                (near, name.clone())
+            }
+        };
+        let make = std::fs::create_dir_all(lib.vault.root().join(&dir_part))
+            .map_err(|e| CoreError::io(&dir_part, e))
+            .and_then(|()| lib.vault.create_note(&dir_part, &title));
+        (make, Arc::clone(&lib.worker), lib.vault.clone())
+    });
+    let Some((result, worker, vault)) = created else {
+        return false;
+    };
+    match result {
+        Ok(path) | Err(CoreError::AlreadyExists(path)) => {
+            eprintln!("{APP_NAME}: created note {}", path.display());
+            worker.send(IndexRequest::Upsert {
+                path: path.clone(),
+                text: String::new(),
+            });
+            // Show it in the sidebar now instead of waiting for the watcher.
+            if let Ok(list) = vault.list() {
+                apply_listing(app, vault.root(), list);
+            }
+            open_note(app, &path, None)
+        }
+        Err(err) => {
+            app.alert(
+                &format!("“{name}” could not be created."),
+                &err.to_string(),
+                &["OK"],
+                0,
+            );
+            true
+        }
+    }
+}
+
+// ----- Launch ---------------------------------------------------------------------------------------
+
+/// At launch: reopen the remembered library (or `PURSION_LIBRARY`) and
+/// restore the sidebar.
+pub fn restore_on_launch(app: &AppDelegate) {
+    let (path, remembered) = match std::env::var_os(ENV_LIBRARY) {
+        Some(path) => (Some(PathBuf::from(path)), false),
+        None => (defaults_string(DEFAULTS_LIBRARY).map(PathBuf::from), true),
+    };
+    let Some(path) = path.filter(|p| p.is_dir()) else {
+        return;
+    };
+    if !open_library(app, &path, false, false) {
+        return;
+    }
+    let wide = app
+        .window()
+        .is_some_and(|w| w.frame().size.width >= SIDEBAR_AUTO_HIDE_BELOW);
+    let visible = if remembered {
+        defaults_bool(DEFAULTS_SIDEBAR).unwrap_or(wide)
+    } else {
+        true
+    };
+    if let Some(chrome) = chrome() {
+        chrome.set_visible(visible, false);
+    }
+}
+
+/// Hooks for the dev harnesses (panels, library self-test).
+pub fn schedule_from_env() {
+    crate::switcher::schedule_from_env();
+    crate::library_selftest::schedule_from_env();
+}
+
+/// Current sidebar row count, for self-checks.
+pub fn sidebar_row_count() -> usize {
+    chrome().map_or(0, |c| c.list.row_count())
+}
+
+/// A synchronous re-listing, for self-checks.
+pub fn sync_now(app: &AppDelegate) {
+    let Some((root, vault)) = with_lib(|lib| (lib.vault.root().to_path_buf(), lib.vault.clone()))
+    else {
+        return;
+    };
+    if let Ok(list) = vault.list() {
+        apply_listing(app, &root, list);
+    }
+}
+
+/// Clicks sidebar row `index`, for self-checks.
+pub fn click_row_for_selftest(app: &AppDelegate, index: usize) {
+    sidebar_click(app, index);
+}
+
+/// The sidebar's folder names and notes as `(depth, name, is_folder)`.
+pub fn sidebar_rows_for_selftest() -> Vec<(usize, String, bool)> {
+    with_lib(|lib| {
+        lib.rows
+            .iter()
+            .map(|r| (r.depth, r.name.clone(), matches!(r.kind, RowKind::Folder(_))))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The URL of the library folder, for self-checks.
+#[allow(dead_code)]
+pub fn library_url() -> Option<Retained<NSURL>> {
+    library_root().map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy())))
+}
+
+/// Silences "unused" for items only the harness reaches.
+#[allow(dead_code)]
+fn _keep(_: Prompt, _: BTreeMap<u8, u8>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(root: &str, rel: &str) -> VaultEntry {
+        let rel_path = PathBuf::from(rel);
+        VaultEntry {
+            path: PathBuf::from(root).join(&rel_path),
+            title: rel_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            rel_path,
+            modified: None,
+            len: 0,
+        }
+    }
+
+    fn sample() -> Vec<VaultEntry> {
+        ["Zeta.md", "alpha.md", "Projects/Plan.md", "Projects/old/Archive.md", "Journal/2024.md"]
+            .iter()
+            .map(|r| entry("/lib", r))
+            .collect()
+    }
+
+    #[test]
+    fn rows_list_folders_first_then_notes_sorted() {
+        let rows = build_rows(&sample(), &HashSet::new());
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Journal", "Projects", "alpha", "Zeta"]);
+        assert!(matches!(rows[0].kind, RowKind::Folder(_)));
+        assert!(matches!(rows[2].kind, RowKind::Note(_)));
+    }
+
+    #[test]
+    fn expanded_folders_show_children_nested() {
+        let expanded: HashSet<PathBuf> =
+            [PathBuf::from("Projects"), PathBuf::from("Projects/old")].into();
+        let rows = build_rows(&sample(), &expanded);
+        let shape: Vec<_> = rows.iter().map(|r| (r.depth, r.name.as_str())).collect();
+        assert_eq!(
+            shape,
+            [
+                (0, "Journal"),
+                (0, "Projects"),
+                (1, "old"),
+                (2, "Archive"),
+                (1, "Plan"),
+                (0, "alpha"),
+                (0, "Zeta"),
+            ]
+        );
+    }
+
+    #[test]
+    fn collapsed_ancestor_hides_expanded_child() {
+        let expanded: HashSet<PathBuf> = [PathBuf::from("Projects/old")].into();
+        let rows = build_rows(&sample(), &expanded);
+        assert!(rows.iter().all(|r| r.name != "Archive"));
+    }
+
+    #[test]
+    fn wiki_resolves_by_stem_case_insensitively() {
+        let entries = sample();
+        let hit = resolve_wiki(&entries, "plan", None).map(|e| e.title.as_str());
+        assert_eq!(hit, Some("Plan"));
+        let hit = resolve_wiki(&entries, "Plan.md", None).map(|e| e.title.as_str());
+        assert_eq!(hit, Some("Plan"));
+        assert!(resolve_wiki(&entries, "nothing", None).is_none());
+        assert!(resolve_wiki(&entries, "  ", None).is_none());
+    }
+
+    #[test]
+    fn wiki_with_slash_matches_relative_path() {
+        let entries = sample();
+        let hit = resolve_wiki(&entries, "projects/old/archive", None).map(|e| e.rel_path.clone());
+        assert_eq!(hit, Some(PathBuf::from("Projects/old/Archive.md")));
+        assert!(resolve_wiki(&entries, "old/archive", None).is_none());
+    }
+
+    #[test]
+    fn wiki_prefers_the_linking_notes_folder_then_shallowest() {
+        let entries: Vec<_> = ["a/Note.md", "b/Note.md", "Note.md"]
+            .iter()
+            .map(|r| entry("/lib", r))
+            .collect();
+        let near = Path::new("/lib/b/other.md");
+        let hit = resolve_wiki(&entries, "note", Some(near)).map(|e| e.rel_path.clone());
+        assert_eq!(hit, Some(PathBuf::from("b/Note.md")));
+        let hit = resolve_wiki(&entries, "note", None).map(|e| e.rel_path.clone());
+        assert_eq!(hit, Some(PathBuf::from("Note.md")));
+    }
+
+    #[test]
+    fn link_at_finds_wiki_link_by_utf16_offset() {
+        let text = "é😀 see [[Plan|the plan]] now";
+        // "é" 1 + "😀" 2 + " see " 5 = 8 -> link starts at 8.
+        let link = link_at(text, 10).expect("inside the link");
+        assert_eq!(link.target, LinkTarget::Wiki("Plan".into()));
+        assert!(link_at(text, 2).is_none());
+        let end = link.range.end;
+        assert!(link_at(text, end).is_some(), "just after ]] still hits");
+        assert!(link_at(text, end + 2).is_none());
+    }
+
+    #[test]
+    fn link_at_ignores_code() {
+        assert!(link_at("`[[Plan]]`", 4).is_none());
+    }
+
+    #[test]
+    fn untitled_names_skip_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(unique_untitled(dir.path()), "Untitled.md");
+        std::fs::write(dir.path().join("Untitled.md"), "").unwrap();
+        assert_eq!(unique_untitled(dir.path()), "Untitled 2.md");
+        std::fs::write(dir.path().join("Untitled 2.md"), "").unwrap();
+        assert_eq!(unique_untitled(dir.path()), "Untitled 3.md");
+    }
+
+    #[test]
+    fn diff_reports_changed_added_and_removed() {
+        let t = std::time::SystemTime::UNIX_EPOCH;
+        let mut a = entry("/lib", "a.md");
+        a.modified = Some(t);
+        let mut b = entry("/lib", "b.md");
+        b.modified = Some(t);
+        let old = vec![a.clone(), b.clone()];
+        let mut a2 = a.clone();
+        a2.len = 5;
+        let c = entry("/lib", "c.md");
+        let new = vec![a2, c];
+        let (changed, removed) = diff_entries(&old, &new);
+        assert_eq!(changed, [PathBuf::from("/lib/a.md"), PathBuf::from("/lib/c.md")]);
+        assert_eq!(removed, [PathBuf::from("/lib/b.md")]);
+        let (changed, removed) = diff_entries(&old, &old);
+        assert!(changed.is_empty() && removed.is_empty());
+    }
+}
