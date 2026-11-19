@@ -80,8 +80,7 @@ impl IndexWorker {
                         }
                         IndexRequest::Rename { from, to } => {
                             index.rename(&from, &to);
-                            links.remove(&from);
-                            // Link graph re-learns `to` on its next Upsert.
+                            links.rename(&from, &to);
                         }
                         IndexRequest::Search {
                             query,
@@ -114,5 +113,84 @@ impl Drop for IndexWorker {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::mpsc;
+
+    fn search(w: &IndexWorker, q: &str) -> Vec<SearchHit> {
+        let (tx, rx) = mpsc::channel();
+        assert!(w.send(IndexRequest::Search {
+            query: q.into(),
+            limit: 50,
+            reply: Box::new(move |h| {
+                let _ = tx.send(h);
+            }),
+        }));
+        rx.recv().unwrap()
+    }
+
+    fn backlinks(w: &IndexWorker, p: &str) -> Vec<Backlink> {
+        let (tx, rx) = mpsc::channel();
+        assert!(w.send(IndexRequest::Backlinks {
+            path: p.into(),
+            reply: Box::new(move |h| {
+                let _ = tx.send(h);
+            }),
+        }));
+        rx.recv().unwrap()
+    }
+
+    fn upsert(w: &IndexWorker, p: &str, t: &str) {
+        assert!(w.send(IndexRequest::Upsert {
+            path: p.into(),
+            text: t.into(),
+        }));
+    }
+
+    #[test]
+    fn handles_every_request_without_panicking() {
+        let w = IndexWorker::spawn().unwrap();
+        upsert(&w, "/v/a.md", "hello [[b]]");
+        upsert(&w, "/v/b.md", "world");
+        assert_eq!(search(&w, "hello").len(), 1);
+        assert_eq!(backlinks(&w, "/v/b.md").len(), 1);
+
+        assert!(w.send(IndexRequest::Rename {
+            from: "/v/a.md".into(),
+            to: "/v/c.md".into(),
+        }));
+        // Search and links follow the rename.
+        assert_eq!(search(&w, "hello")[0].path, Path::new("/v/c.md"));
+        let bl = backlinks(&w, "/v/b.md");
+        assert_eq!(bl.len(), 1);
+        assert_eq!(bl[0].from, Path::new("/v/c.md"));
+
+        assert!(w.send(IndexRequest::Remove {
+            path: "/v/c.md".into(),
+        }));
+        assert!(search(&w, "hello").is_empty());
+        assert!(backlinks(&w, "/v/b.md").is_empty());
+
+        // Unknown paths are no-ops.
+        assert!(w.send(IndexRequest::Remove {
+            path: "/nope.md".into(),
+        }));
+        assert!(w.send(IndexRequest::Rename {
+            from: "/nope.md".into(),
+            to: "/nope2.md".into(),
+        }));
+        assert_eq!(search(&w, "world").len(), 1);
+    }
+
+    #[test]
+    fn drop_joins_thread() {
+        let w = IndexWorker::spawn().unwrap();
+        upsert(&w, "/v/a.md", "x");
+        drop(w);
     }
 }
