@@ -15,21 +15,19 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackgroundColorAttributeName, NSBorderType, NSClipView, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyle,
-    NSParagraphStyleAttributeName, NSScrollView, NSScrollerStyle, NSTextView,
+    NSScrollView, NSScrollerStyle, NSTextStorage, NSTextView,
 };
 use objc2_foundation::{
-    NSAttributedString, NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString,
+    NSAttributedString, NSDictionary, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use crate::layout::TextLayout;
+use crate::styling::{body_attributes, Attributes};
 use crate::text_view::PursionTextView;
 use crate::theme::Theme;
 
 /// `FLT_MAX`, the conventional "unbounded" text container height.
 const UNBOUNDED: f64 = f32::MAX as f64;
-
-type Attributes = NSDictionary<NSAttributedStringKey, AnyObject>;
 
 pub struct Editor {
     pub scroll_view: Retained<NSScrollView>,
@@ -41,13 +39,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(
-        mtm: MainThreadMarker,
-        frame: NSRect,
-        font: &NSFont,
-        theme: &Theme,
-        text: &str,
-    ) -> Self {
+    pub fn new(mtm: MainThreadMarker, frame: NSRect, font: &NSFont, theme: &Theme) -> Self {
         let scroll_view = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
         scroll_view.setHasVerticalScroller(true);
         scroll_view.setHasHorizontalScroller(false);
@@ -111,7 +103,6 @@ impl Editor {
         text_view.setDefaultParagraphStyle(Some(paragraph));
         set_typing_attributes(&text_view, &attributes);
         set_selection_background(&text_view, theme);
-        set_text(&text_view, text, &attributes);
 
         scroll_view.setDocumentView(Some(&text_view));
 
@@ -128,6 +119,41 @@ impl Editor {
     /// True when the view runs on TextKit 2 (no TextKit 1 fallback).
     pub fn is_textkit2(&self) -> bool {
         self.text_view.textLayoutManager().is_some()
+    }
+
+    /// The text storage (TextKit 2 content storage's backing store).
+    pub fn storage(&self) -> Option<Retained<NSTextStorage>> {
+        // SAFETY: plain getter; the storage is owned by the text view.
+        unsafe { self.text_view.textStorage() }
+    }
+
+    /// Replaces the whole text with `text` in body attributes, lets
+    /// `restyle` add styling in the same editing batch, clears undo (the
+    /// old actions refer to text that no longer exists) and clamps the
+    /// selection to the new text.
+    pub fn replace_all(
+        &self,
+        text: &str,
+        attributes: &Attributes,
+        restyle: impl FnOnce(&NSTextStorage),
+    ) {
+        let selection = self.text_view.selectedRange();
+        match self.storage() {
+            Some(storage) => {
+                storage.beginEditing();
+                storage.setAttributedString(&attributed(text, attributes));
+                restyle(&storage);
+                storage.endEditing();
+            }
+            None => self.text_view.setString(&NSString::from_str(text)),
+        }
+        set_typing_attributes(&self.text_view, attributes);
+        if let Some(undo) = self.text_view.undoManager() {
+            undo.removeAllActions();
+        }
+        let len = self.text_view.string().length();
+        self.text_view
+            .setSelectedRange(NSRange::new(selection.location.min(len), 0));
     }
 
     /// Measure, gutter and paragraph styles, for applying `StyleSpan`s
@@ -183,23 +209,6 @@ impl Editor {
     }
 }
 
-fn body_attributes(
-    font: &NSFont,
-    paragraph: &NSParagraphStyle,
-    theme: &Theme,
-) -> Retained<Attributes> {
-    // SAFETY: AppKit-exported constant attribute keys.
-    let keys = unsafe {
-        [
-            NSFontAttributeName,
-            NSParagraphStyleAttributeName,
-            NSForegroundColorAttributeName,
-        ]
-    };
-    let values: [&AnyObject; 3] = [font, paragraph, &theme.text];
-    NSDictionary::from_slices(&keys, &values)
-}
-
 fn set_typing_attributes(text_view: &NSTextView, attributes: &Attributes) {
     // SAFETY: keys are attribute names with values of the documented types
     // (NSFont, NSParagraphStyle, NSColor).
@@ -215,22 +224,14 @@ fn set_selection_background(text_view: &NSTextView, theme: &Theme) {
     unsafe { text_view.setSelectedTextAttributes(&attrs) };
 }
 
-/// Replaces the whole text with `text` in body attributes, without
-/// registering an undo action.
-fn set_text(text_view: &NSTextView, text: &str, attributes: &Attributes) {
-    let string = NSString::from_str(text);
+/// `text` as an attributed string in `attributes`.
+fn attributed(text: &str, attributes: &Attributes) -> Retained<NSAttributedString> {
     // SAFETY: `attributes` holds attribute keys with correctly typed values.
-    let attributed = unsafe {
+    unsafe {
         NSAttributedString::initWithString_attributes(
             NSAttributedString::alloc(),
-            &string,
+            &NSString::from_str(text),
             Some(attributes),
         )
-    };
-    // SAFETY: plain getter; under TextKit 2 this is the content storage's
-    // backing store, which is the supported way to edit text in bulk.
-    match unsafe { text_view.textStorage() } {
-        Some(storage) => storage.setAttributedString(&attributed),
-        None => text_view.setString(&string),
     }
 }

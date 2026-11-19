@@ -106,7 +106,10 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         atomic_write(&link, b"two").unwrap();
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read_to_string(&real).unwrap(), "two");
         assert_eq!(fs::read_dir(&real_dir).unwrap().count(), 1);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);

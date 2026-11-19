@@ -16,18 +16,29 @@
  NSTextStorage attributes  ──►  NSTextView (TextKit 2) draws
 ```
 
-Editing loop (main thread):
+Editing loop (main thread; `crates/pursion-writes/src/delegate.rs`):
 
 1. User types; `NSTextStorage` changes.
 2. `NSTextStorageDelegate textStorage:didProcessEditing:` (characters edited)
    gives `editedRange` + `changeInLength`. The app derives the replaced range
-   in the old text and the inserted string, and calls
-   `Document::replace_range(old_range, &inserted)` -> `TextEdit`.
+   in the old text (`editedRange.length - changeInLength`) and the inserted
+   string, and calls `Document::replace_range(old_range, &inserted)` ->
+   `TextEdit`. If that ever fails, the document is resynced from the view
+   and fully re-highlighted.
 3. `Highlighter::apply_edit(doc.text(), edit)` -> `Restyle` for the touched
-   lines only. The app applies attributes inside `beginEditing/endEditing`
-   (attribute-only changes do not re-enter step 2's character path).
+   lines only; `styling::Styler::apply` sets the attributes directly in the
+   delegate callback (AppKit allows attribute-only changes there). No nested
+   `beginEditing/endEditing` inside the callback: a nested `endEditing`
+   would run `processEditing` re-entrantly and reset the outer edit's
+   range/delta. An `applying` flag makes the delegate ignore edits the app
+   makes itself. Load/reload replace the whole text and restyle it inside
+   one `beginEditing/endEditing` batch, outside the delegate.
 4. `Autosaver::note_edit(now)`; a repeating `NSTimer` (250 ms) checks
-   `should_save` and calls `Document::save()` (atomic write).
+   `should_save` and calls `Document::save()` (atomic write). Also saved on
+   ⌘S, window close, app deactivation and quit. `CoreError::Conflict` (disk
+   changed since we last read/wrote) shows an alert: "Keep Mine"
+   (`save_overwriting`) or "Reload from Disk" (`reload`). Untitled documents
+   are not autosaved; ⌘S / quit offer a save panel.
 5. Focus mode: on selection change, `focus_range(text, caret, unit)` gives
    the undimmed range; everything else gets the dimmed foreground colour
    (applied as temporary layout attributes / rendering attributes so it never
@@ -66,7 +77,8 @@ Rules:
 - Never share a `Document` across threads; send `String` snapshots.
 - Background results carry the `Document::generation()` they used; the main
   thread drops them if the document has moved on.
-- External change: watcher event -> main thread ->
+- External change: the open file's folder is watched (`VaultWatcher`);
+  events for the file are coalesced and hopped to the main queue ->
   `Document::check_external_change()`. `Unchanged` (incl. our own saves) is
   ignored; `Modified` reloads silently when clean, otherwise asks; `Deleted`
   marks the window's document as missing and keeps the text.

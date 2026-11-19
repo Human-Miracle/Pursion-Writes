@@ -85,6 +85,14 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   `PURSION_SNAPSHOT=/abs/out.png ./target/debug/pursion-writes &` then wait
   ~3 s, read the PNG, kill the process. It renders the window's content view
   (no titlebar, no caret).
+- `PURSION_SNAPSHOT_DELAY=<seconds>` delays the capture (default 1).
+- `PURSION_SELFTEST=1` drives real edits through the text view (insert,
+  delete, undo, redo), checks the `Document` stays equal to the view and
+  that the applied styling matches a fresh `highlight_all`, and prints
+  `selftest: ...` lines. Autosave then writes the edits, so run it on a
+  scratch copy of a file.
+- File > Open… is ⌘⇧O (⌘O is reserved for the quick switcher); File > Save
+  is ⌘S.
 - Startup logs on stderr report the body font and `TextKit 2`. Never call
   `-[NSTextView layoutManager]`: it silently drops the view to TextKit 1.
 

@@ -12,14 +12,17 @@ use objc2_foundation::NSArray;
 const BACKGROUND: (u32, u32) = (0xF7F7F5, 0x1B1B1B);
 const TEXT: (u32, u32) = (0x1F1F1F, 0xD4D4D4);
 const CARET: (u32, u32) = (0x16A0F5, 0x2AAAFF);
+/// Greyed Markdown syntax, markers and URLs.
+const SYNTAX: (u32, u32) = (0xB0B0AC, 0x5C5C5C);
 /// Selection = caret colour at 22% (light) / 30% (dark) alpha.
 const SELECTION_ALPHA: (f64, f64) = (0.22, 0.30);
 
-/// The colours the spike editor needs. All are appearance-dynamic.
+/// The colours the editor needs. All are appearance-dynamic.
 pub struct Theme {
     pub background: Retained<NSColor>,
     pub text: Retained<NSColor>,
     pub caret: Retained<NSColor>,
+    pub syntax: Retained<NSColor>,
     pub selection: Retained<NSColor>,
 }
 
@@ -29,6 +32,7 @@ impl Theme {
             background: dynamic(srgb(BACKGROUND.0, 1.0), srgb(BACKGROUND.1, 1.0)),
             text: dynamic(srgb(TEXT.0, 1.0), srgb(TEXT.1, 1.0)),
             caret: dynamic(srgb(CARET.0, 1.0), srgb(CARET.1, 1.0)),
+            syntax: dynamic(srgb(SYNTAX.0, 1.0), srgb(SYNTAX.1, 1.0)),
             selection: dynamic(
                 srgb(CARET.0, SELECTION_ALPHA.0),
                 srgb(CARET.1, SELECTION_ALPHA.1),

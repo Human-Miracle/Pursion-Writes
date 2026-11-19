@@ -390,7 +390,10 @@ mod tests {
         assert_eq!(doc.path().unwrap(), real.as_path());
         doc.set_text("two".into());
         doc.save().unwrap();
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read_to_string(&real).unwrap(), "two");
     }
 

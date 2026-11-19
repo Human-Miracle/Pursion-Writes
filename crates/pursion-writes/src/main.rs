@@ -3,9 +3,10 @@
 //! This crate is the ONLY one allowed to use `unsafe` and AppKit; all logic
 //! lives in `pursion-core`, `pursion-style` and `pursion-search`.
 //!
-//! Phase 0 spike: NSApplication + menu + NSWindow + TextKit 2 NSTextView,
-//! bundled iA Writer Quattro font, 64-character measure, 1.5x line height,
-//! design-token colours that follow light/dark.
+//! Phase 1: one window editing one Markdown file. TextKit 2 NSTextView kept
+//! in sync with a `pursion_core::Document`, incremental `pursion_style`
+//! highlighting (greyed syntax, hanging heading/list markers), autosave
+//! with conflict detection and external-change reload.
 
 #[cfg(target_os = "macos")]
 mod delegate;
@@ -18,7 +19,13 @@ mod layout;
 #[cfg(target_os = "macos")]
 mod menu;
 #[cfg(target_os = "macos")]
+mod selftest;
+#[cfg(target_os = "macos")]
+mod session;
+#[cfg(target_os = "macos")]
 mod snapshot;
+#[cfg(target_os = "macos")]
+mod styling;
 #[cfg(target_os = "macos")]
 mod text_view;
 #[cfg(target_os = "macos")]
@@ -28,8 +35,6 @@ mod theme;
 #[cfg(target_os = "macos")]
 use objc2_natural_language as _;
 use pursion_search as _;
-#[cfg(target_os = "macos")]
-use {dispatch2 as _, pursion_style as _};
 
 /// Bundle identifier used in Info.plist and for user defaults.
 pub const BUNDLE_ID: &str = "com.pursion.writes";
@@ -39,15 +44,6 @@ pub const APP_NAME: &str = "Pursion Writes";
 /// Text shown when the app is started without a file argument.
 #[cfg(target_os = "macos")]
 const WELCOME_TEXT: &str = include_str!("welcome.md");
-
-/// What the first window shows.
-#[cfg(target_os = "macos")]
-pub struct InitialDocument {
-    /// The Markdown source.
-    pub text: String,
-    /// File name for the window subtitle, if a file was opened.
-    pub file_name: Option<String>,
-}
 
 /// The first positional argument. Skips `-psn_…` (old Finder launches) and
 /// `-Key value` pairs, which Cocoa reads as the NSUserDefaults argument
@@ -69,27 +65,20 @@ fn file_argument() -> Option<std::ffi::OsString> {
     None
 }
 
-/// Loads the file argument or falls back to the welcome text. Errors are
-/// reported on stderr and never abort startup.
+/// Opens the file argument or falls back to the (untitled) welcome text.
+/// Errors are reported on stderr and never abort startup.
 #[cfg(target_os = "macos")]
-fn initial_document() -> InitialDocument {
-    let arg = file_argument();
-    if let Some(arg) = arg {
+fn initial_document() -> pursion_core::Document {
+    if let Some(arg) = file_argument() {
         let path = std::path::PathBuf::from(arg);
         match pursion_core::Document::open(&path) {
-            Ok(doc) => {
-                return InitialDocument {
-                    text: doc.text().to_owned(),
-                    file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
-                }
-            }
+            Ok(doc) => return doc,
             Err(err) => eprintln!("{APP_NAME}: could not open {}: {err}", path.display()),
         }
     }
-    InitialDocument {
-        text: WELCOME_TEXT.to_owned(),
-        file_name: None,
-    }
+    let mut doc = pursion_core::Document::new_untitled();
+    doc.set_text(WELCOME_TEXT.to_owned());
+    doc
 }
 
 #[cfg(target_os = "macos")]

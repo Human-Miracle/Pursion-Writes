@@ -1,5 +1,6 @@
 //! Dev aid: `PURSION_SNAPSHOT=/path/out.png` renders the first window's
-//! content view to a PNG shortly after launch. Unlike `screencapture`, this
+//! content view to a PNG shortly after launch (`PURSION_SNAPSHOT_DELAY`
+//! seconds, default 1). Unlike `screencapture`, this
 //! needs no Screen Recording permission, so agents and CI can verify the UI.
 //!
 //! The caret and the system titlebar are not part of the capture.
@@ -16,7 +17,9 @@ use crate::text_view::{PursionTextView, CARET_WIDTH};
 
 /// Env var naming the PNG to write.
 pub const ENV_VAR: &str = "PURSION_SNAPSHOT";
-/// Delay so the first layout/draw pass has completed.
+/// Optional env var overriding the delay, in seconds.
+pub const DELAY_ENV_VAR: &str = "PURSION_SNAPSHOT_DELAY";
+/// Default delay so the first layout/draw pass has completed.
 const DELAY_SECONDS: f64 = 1.0;
 
 /// Schedules a one-shot capture if `PURSION_SNAPSHOT` is set.
@@ -24,6 +27,11 @@ pub fn schedule_from_env() {
     let Some(path) = std::env::var_os(ENV_VAR).map(PathBuf::from) else {
         return;
     };
+    let delay = std::env::var(DELAY_ENV_VAR)
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .unwrap_or(DELAY_SECONDS);
     // Captures only a `PathBuf` (Send), as the timer API requires.
     let block = RcBlock::new(
         move |_timer: NonNull<NSTimer>| match MainThreadMarker::new() {
@@ -33,9 +41,8 @@ pub fn schedule_from_env() {
     );
     // SAFETY: the block is Send-safe (captures only a PathBuf). A scheduled
     // timer fires on the current (main) run loop.
-    let _timer = unsafe {
-        NSTimer::scheduledTimerWithTimeInterval_repeats_block(DELAY_SECONDS, false, &block)
-    };
+    let _timer =
+        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(delay, false, &block) };
 }
 
 fn capture(mtm: MainThreadMarker, path: &std::path::Path) {

@@ -85,7 +85,18 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         ],
     );
 
-    let (file_item, _) = submenu(mtm, "File", &[item(mtm, "Close", sel!(performClose:), "w")]);
+    // ⌘O is reserved for the quick switcher; Open… is ⌘⇧O for now.
+    // `openFile:` / `saveFile:` are implemented by `AppDelegate`.
+    let (file_item, _) = submenu(
+        mtm,
+        "File",
+        &[
+            item_with_modifiers(mtm, "Open…", sel!(openFile:), "o", cmd_shift),
+            sep(),
+            item(mtm, "Save", sel!(saveFile:), "s"),
+            item(mtm, "Close", sel!(performClose:), "w"),
+        ],
+    );
 
     let find = item(mtm, "Find…", sel!(performFindPanelAction:), "f");
     find.setTag(FIND_SHOW_INTERFACE_TAG);
