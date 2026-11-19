@@ -9,8 +9,10 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSBitmapImageFileType};
+use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSScrollView, NSView};
 use objc2_foundation::{NSDictionary, NSString, NSTimer};
+
+use crate::text_view::{PursionTextView, CARET_WIDTH};
 
 /// Env var naming the PNG to write.
 pub const ENV_VAR: &str = "PURSION_SNAPSHOT";
@@ -59,5 +61,35 @@ fn capture(mtm: MainThreadMarker, path: &std::path::Path) {
         eprintln!("snapshot: wrote {}", path.display());
     } else {
         eprintln!("snapshot: failed to write {}", path.display());
+    }
+    log_caret(&view);
+}
+
+/// The caret is not in the bitmap, so report its geometry instead: the
+/// macOS 14+ `NSTextInsertionIndicator` frames (or that the legacy
+/// `drawInsertionPointInRect:` path is in use).
+fn log_caret(content_view: &NSView) {
+    let text_view = content_view
+        .downcast_ref::<NSScrollView>()
+        .and_then(|scroll| scroll.documentView())
+        .and_then(|doc| doc.downcast::<PursionTextView>().ok());
+    let Some(text_view) = text_view else {
+        return;
+    };
+    let indicators = text_view.insertion_indicators();
+    if indicators.is_empty() {
+        eprintln!("snapshot: caret uses legacy drawing ({CARET_WIDTH} pt rect)");
+    }
+    for indicator in indicators {
+        let frame = indicator.frame();
+        eprintln!(
+            "snapshot: caret indicator at ({:.1}, {:.1}) size {:.1}x{:.1}, mode {:?}, hidden {}",
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+            indicator.displayMode(),
+            indicator.isHidden(),
+        );
     }
 }

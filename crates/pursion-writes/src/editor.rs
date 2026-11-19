@@ -1,32 +1,31 @@
 //! The writing surface: an overlay-scroller `NSScrollView` hosting a
-//! TextKit 2 `NSTextView`, configured per the design tokens.
+//! TextKit 2 `PursionTextView`, configured per the design tokens.
+//!
+//! Geometry (measure, hanging-marker gutter, typewriter insets) lives in
+//! [`crate::layout`]; see its module docs for the container layout.
 //!
 //! TextKit 2 note: never call `-[NSTextView layoutManager]` on this view.
 //! Doing so silently and permanently switches it to TextKit 1
 //! compatibility mode. Use `textLayoutManager` / `textContentStorage`.
 
+use std::cell::Cell;
+
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackgroundColorAttributeName, NSBorderType, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSScrollView, NSScrollerStyle, NSStringDrawing, NSTextView,
+    NSAutoresizingMaskOptions, NSBackgroundColorAttributeName, NSBorderType, NSClipView, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyle,
+    NSParagraphStyleAttributeName, NSScrollView, NSScrollerStyle, NSTextView,
 };
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString,
 };
 
+use crate::layout::TextLayout;
+use crate::text_view::PursionTextView;
 use crate::theme::Theme;
 
-/// Characters per line (design token).
-const MEASURE_CHARS: f64 = 64.0;
-/// Line height as a multiple of the font's natural line height.
-const LINE_HEIGHT_MULTIPLE: f64 = 1.5;
-/// Minimum side margin; also leaves room for hanging `#` markers.
-const MIN_SIDE_MARGIN: f64 = 32.0;
-/// Top/bottom breathing room inside the text view.
-const VERTICAL_INSET: f64 = 48.0;
 /// `FLT_MAX`, the conventional "unbounded" text container height.
 const UNBOUNDED: f64 = f32::MAX as f64;
 
@@ -34,9 +33,11 @@ type Attributes = NSDictionary<NSAttributedStringKey, AnyObject>;
 
 pub struct Editor {
     pub scroll_view: Retained<NSScrollView>,
-    pub text_view: Retained<NSTextView>,
-    /// Width of the text column in points (64 x advance of `0`).
-    measure: f64,
+    pub text_view: Retained<PursionTextView>,
+    /// Measure, gutter, line height and the shared paragraph styles.
+    layout: TextLayout,
+    /// Typewriter mode: caret line kept at 50% of the visible height.
+    typewriter: Cell<bool>,
 }
 
 impl Editor {
@@ -58,11 +59,16 @@ impl Editor {
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
+        // The app delegate re-applies the insets on this view's frame changes.
+        scroll_view
+            .contentView()
+            .setPostsFrameChangedNotifications(true);
         let content = scroll_view.contentSize();
+        let layout = TextLayout::new(font);
 
         // Explicit TextKit 2 (macOS 12+). `initWithFrame:` is also TK2 on
         // macOS 13+, but being explicit documents intent.
-        let text_view = NSTextView::initUsingTextLayoutManager(NSTextView::alloc(mtm), true);
+        let text_view = PursionTextView::new_textkit2(mtm);
         if text_view.textLayoutManager().is_none() {
             eprintln!("editor: TextKit 2 unavailable, running on TextKit 1");
         }
@@ -74,8 +80,13 @@ impl Editor {
         text_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         // SAFETY: plain getter; the container is owned by the text view.
         if let Some(container) = unsafe { text_view.textContainer() } {
-            container.setContainerSize(NSSize::new(content.width, UNBOUNDED));
-            container.setWidthTracksTextView(true);
+            // Fixed width (measure + gutter), maintained by `update_insets`;
+            // tracking the view would make the column as wide as the window.
+            container.setWidthTracksTextView(false);
+            container.setContainerSize(NSSize::new(
+                layout.column(content.width).container_width,
+                UNBOUNDED,
+            ));
             // Measure is exact: no extra padding inside the column.
             container.setLineFragmentPadding(0.0);
         }
@@ -90,15 +101,14 @@ impl Editor {
         text_view.setUsesFindBar(true);
 
         // Look.
-        let paragraph = NSMutableParagraphStyle::new();
-        paragraph.setLineHeightMultiple(LINE_HEIGHT_MULTIPLE);
-        let attributes = body_attributes(font, &paragraph, theme);
+        let paragraph = layout.body_paragraph_style();
+        let attributes = body_attributes(font, paragraph, theme);
         text_view.setFont(Some(font));
         text_view.setTextColor(Some(&theme.text));
         text_view.setBackgroundColor(&theme.background);
         text_view.setDrawsBackground(true);
         text_view.setInsertionPointColor(Some(&theme.caret));
-        text_view.setDefaultParagraphStyle(Some(&paragraph));
+        text_view.setDefaultParagraphStyle(Some(paragraph));
         set_typing_attributes(&text_view, &attributes);
         set_selection_background(&text_view, theme);
         set_text(&text_view, text, &attributes);
@@ -108,9 +118,10 @@ impl Editor {
         let editor = Self {
             scroll_view,
             text_view,
-            measure: measure_width(font),
+            layout,
+            typewriter: Cell::new(false),
         };
-        editor.update_insets();
+        editor.refresh_insets();
         editor
     }
 
@@ -119,31 +130,62 @@ impl Editor {
         self.text_view.textLayoutManager().is_some()
     }
 
-    /// Re-centres the 64-character column. Call whenever the scroll view's
-    /// width changes (window resize, full screen, sidebar toggle).
-    pub fn update_insets(&self) {
-        let width = self.scroll_view.contentSize().width;
-        let side = ((width - self.measure) / 2.0).max(MIN_SIDE_MARGIN).floor();
-        let inset = NSSize::new(side, VERTICAL_INSET);
+    /// Measure, gutter and paragraph styles, for applying `StyleSpan`s
+    /// (e.g. `editor.layout().heading_paragraph_style(level)`).
+    pub fn layout(&self) -> &TextLayout {
+        &self.layout
+    }
+
+    /// The scroll view's clip view; its frame-change notifications drive
+    /// [`Editor::refresh_insets`].
+    pub fn clip_view(&self) -> Retained<NSClipView> {
+        self.scroll_view.contentView()
+    }
+
+    #[allow(dead_code)] // Read by the typewriter-scroll integration.
+    pub fn typewriter(&self) -> bool {
+        self.typewriter.get()
+    }
+
+    /// Turns typewriter mode on/off and re-applies the insets.
+    #[allow(dead_code)] // Wired to a menu item by the integration.
+    pub fn set_typewriter(&self, on: bool) {
+        self.typewriter.set(on);
+        self.refresh_insets();
+    }
+
+    /// [`Editor::update_insets`] with the current typewriter flag.
+    pub fn refresh_insets(&self) {
+        self.update_insets(self.typewriter.get());
+    }
+
+    /// Re-centres the body column (gutter to its left) and sets the
+    /// vertical inset. With `typewriter` the vertical inset is half the
+    /// visible height minus half a line, so the first and last lines can
+    /// scroll to 50%. Call whenever the clip view's size changes (window
+    /// resize, full screen, sidebar toggle); only changed values are set.
+    pub fn update_insets(&self, typewriter: bool) {
+        let visible = self.scroll_view.contentSize();
+        let column = self.layout.column(visible.width);
+        // SAFETY: plain getter; the container is owned by the text view.
+        if let Some(container) = unsafe { self.text_view.textContainer() } {
+            if container.size().width != column.container_width {
+                container.setContainerSize(NSSize::new(column.container_width, UNBOUNDED));
+            }
+        }
+        let inset = NSSize::new(
+            column.inset_x,
+            self.layout.vertical_inset(visible.height, typewriter),
+        );
         if self.text_view.textContainerInset() != inset {
             self.text_view.setTextContainerInset(inset);
         }
     }
 }
 
-/// 64 x the advance of `0` in `font`.
-fn measure_width(font: &NSFont) -> f64 {
-    // SAFETY: AppKit-exported constant attribute key.
-    let key = unsafe { NSFontAttributeName };
-    let attrs: Retained<Attributes> = NSDictionary::from_slices(&[key], &[font as &AnyObject]);
-    // SAFETY: `attrs` maps an NSAttributedStringKey to an NSFont, as required.
-    let zero = unsafe { NSString::from_str("0").sizeWithAttributes(Some(&attrs)) };
-    (zero.width * MEASURE_CHARS).ceil()
-}
-
 fn body_attributes(
     font: &NSFont,
-    paragraph: &NSMutableParagraphStyle,
+    paragraph: &NSParagraphStyle,
     theme: &Theme,
 ) -> Retained<Attributes> {
     // SAFETY: AppKit-exported constant attribute keys.

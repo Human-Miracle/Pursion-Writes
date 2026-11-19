@@ -1,0 +1,150 @@
+//! `PursionTextView`: an `NSTextView` subclass whose only job (for now) is
+//! the iA-style caret: [`CARET_WIDTH`] points wide, in the caret colour.
+//!
+//! Two drawing paths exist and both are handled:
+//!
+//! * **macOS 14+**: the caret is an `NSTextInsertionIndicator` subview that
+//!   the text view positions itself. After every caret update / layout we
+//!   widen each indicator's frame and set its colour.
+//! * **macOS 13 (and any legacy fallback)**: AppKit calls
+//!   `drawInsertionPointInRect:color:turnedOn:`. We widen the rect before
+//!   forwarding to `super`, and widen invalidation rects by the same amount
+//!   so no stale caret pixels survive.
+//!
+//! The class is resolved at runtime (`AnyClass::get`), so a missing
+//! `NSTextInsertionIndicator` on macOS 13 just skips the first path.
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyClass;
+use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSColor, NSResponder, NSText, NSTextInsertionIndicator, NSTextView, NSView};
+use objc2_foundation::{NSObject, NSRect};
+
+/// Insertion point width in points (design token).
+pub const CARET_WIDTH: f64 = 2.0;
+/// How deep below the text view to look for insertion indicators.
+const INDICATOR_SEARCH_DEPTH: usize = 3;
+
+define_class!(
+    // SAFETY:
+    // - NSTextView is designed to be subclassed; every override below keeps
+    //   the superclass signature and forwards to `super`.
+    // - `PursionTextView` has no ivars and does not implement `Drop`.
+    #[unsafe(super(NSTextView, NSText, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PursionTextView"]
+    pub struct PursionTextView;
+
+    impl PursionTextView {
+        // SAFETY: matches `-drawInsertionPointInRect:(NSRect)
+        // color:(NSColor *)turnedOn:(BOOL)`; `bool` is bridged to BOOL.
+        #[unsafe(method(drawInsertionPointInRect:color:turnedOn:))]
+        fn draw_insertion_point(&self, rect: NSRect, color: &NSColor, turned_on: bool) {
+            let rect = widen(rect);
+            // SAFETY: forwards the same selector and argument types to super.
+            unsafe {
+                let _: () = msg_send![
+                    super(self),
+                    drawInsertionPointInRect: rect,
+                    color: color,
+                    turnedOn: turned_on
+                ];
+            }
+        }
+
+        // SAFETY: matches `-setNeedsDisplayInRect:(NSRect)
+        // avoidAdditionalLayout:(BOOL)`.
+        #[unsafe(method(setNeedsDisplayInRect:avoidAdditionalLayout:))]
+        fn set_needs_display_in_rect(&self, rect: NSRect, avoid_layout: bool) {
+            let mut rect = rect;
+            rect.size.width += CARET_WIDTH;
+            // SAFETY: forwards the same selector and argument types to super.
+            unsafe {
+                let _: () = msg_send![
+                    super(self),
+                    setNeedsDisplayInRect: rect,
+                    avoidAdditionalLayout: avoid_layout
+                ];
+            }
+        }
+
+        // SAFETY: matches `-updateInsertionPointStateAndRestartTimer:(BOOL)`.
+        #[unsafe(method(updateInsertionPointStateAndRestartTimer:))]
+        fn update_insertion_point(&self, restart: bool) {
+            // SAFETY: forwards the same selector and argument type to super.
+            unsafe {
+                let _: () = msg_send![super(self), updateInsertionPointStateAndRestartTimer: restart];
+            }
+            self.style_insertion_indicators();
+        }
+
+        // SAFETY: matches `-[NSView layout]`.
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            // SAFETY: forwards the same selector to super.
+            unsafe {
+                let _: () = msg_send![super(self), layout];
+            }
+            self.style_insertion_indicators();
+        }
+    }
+);
+
+impl PursionTextView {
+    /// A TextKit 2 text view (`initUsingTextLayoutManager:YES`).
+    pub fn new_textkit2(mtm: MainThreadMarker) -> Retained<Self> {
+        // SAFETY: `-[NSTextView initUsingTextLayoutManager:]` (macOS 12+)
+        // takes a BOOL and returns an initialised instance of the receiver's
+        // class; the subclass adds no ivars that would need initialising.
+        unsafe { msg_send![Self::alloc(mtm), initUsingTextLayoutManager: true] }
+    }
+
+    /// The macOS 14+ caret views currently attached below this text view.
+    pub fn insertion_indicators(&self) -> Vec<Retained<NSTextInsertionIndicator>> {
+        let mut found = Vec::new();
+        if AnyClass::get(c"NSTextInsertionIndicator").is_some() {
+            collect_indicators(self, INDICATOR_SEARCH_DEPTH, &mut found);
+        }
+        found
+    }
+
+    /// Widens and colours every system insertion indicator. Cheap: it only
+    /// touches a frame when the width differs.
+    fn style_insertion_indicators(&self) {
+        let indicators = self.insertion_indicators();
+        if indicators.is_empty() {
+            return;
+        }
+        let color = self.insertionPointColor();
+        for indicator in indicators {
+            let frame = indicator.frame();
+            if frame.size.width != CARET_WIDTH {
+                indicator.setFrame(widen(frame));
+            }
+            indicator.setColor(Some(&color));
+        }
+    }
+}
+
+/// `rect` with the caret width (left edge unchanged).
+fn widen(mut rect: NSRect) -> NSRect {
+    rect.size.width = CARET_WIDTH;
+    rect
+}
+
+fn collect_indicators(
+    view: &NSView,
+    depth: usize,
+    out: &mut Vec<Retained<NSTextInsertionIndicator>>,
+) {
+    if depth == 0 {
+        return;
+    }
+    for sub in view.subviews() {
+        if let Ok(indicator) = sub.clone().downcast::<NSTextInsertionIndicator>() {
+            out.push(indicator);
+        } else {
+            collect_indicators(&sub, depth - 1, out);
+        }
+    }
+}

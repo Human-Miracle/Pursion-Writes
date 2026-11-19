@@ -14,9 +14,13 @@ mod editor;
 #[cfg(target_os = "macos")]
 mod fonts;
 #[cfg(target_os = "macos")]
+mod layout;
+#[cfg(target_os = "macos")]
 mod menu;
 #[cfg(target_os = "macos")]
 mod snapshot;
+#[cfg(target_os = "macos")]
+mod text_view;
 #[cfg(target_os = "macos")]
 mod theme;
 

@@ -22,22 +22,35 @@ pub const BODY_FONT_SIZE: f64 = 17.0;
 /// `kCTFontManagerErrorAlreadyRegistered`: harmless, the font is usable.
 const CT_ERROR_ALREADY_REGISTERED: isize = 105;
 
+/// Font folder name, relative to the bundle's `Contents/Resources`, the
+/// executable's `resources/` and this crate's `resources/`.
+/// `scripts/bundle.sh` copies `resources/` verbatim and `Info.plist` names
+/// the folder in `ATSApplicationFontsPath`, so all of them use this exact
+/// lowercase spelling (APFS volumes can be case-sensitive).
+const FONT_DIR_NAME: &str = "fonts";
+
 /// Candidate font directories, most specific first:
-/// 1. `<App>.app/Contents/Resources/Fonts` (packaged app),
+/// 1. `<App>.app/Contents/Resources/fonts` (packaged app),
 /// 2. `<exe dir>/resources/fonts` (copied next to a bare binary),
-/// 3. the crate's `resources/fonts` (dev builds via `cargo run`).
+/// 3. debug builds only: the crate's `resources/fonts` (`cargo run`).
+///    Release binaries must not depend on the build machine's paths.
 fn font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(res) = NSBundle::mainBundle().resourcePath() {
-        dirs.push(PathBuf::from(res.to_string()).join("Fonts"));
+        dirs.push(PathBuf::from(res.to_string()).join(FONT_DIR_NAME));
     }
     if let Some(exe_dir) = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
     {
-        dirs.push(exe_dir.join("resources/fonts"));
+        dirs.push(exe_dir.join("resources").join(FONT_DIR_NAME));
     }
-    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/fonts"));
+    #[cfg(debug_assertions)]
+    dirs.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(FONT_DIR_NAME),
+    );
     dirs
 }
 

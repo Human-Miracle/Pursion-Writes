@@ -79,12 +79,14 @@ One font family, one size. Weight is the only typographic variation.
 
 | Token | Value | Notes |
 |---|---|---|
-| Font family | iA Writer Quattro S (default), Duo S, Mono S | Bundled in `Resources/Fonts` with `OFL.txt`; registered via `ATSApplicationFontsPath` in the bundle, else at runtime with `CTFontManagerRegisterFontsForURL` (process scope) from `Resources/Fonts` or `crates/pursion-writes/resources/fonts` (dev); system monospaced font is the fallback. Credit: "iA Writer fonts by Information Architects Inc., SIL OFL 1.1". |
+| Font family | iA Writer Quattro S (default), Duo S, Mono S | Bundled in `Contents/Resources/fonts` (lowercase everywhere: `crates/pursion-writes/resources/fonts`, `bundle.sh` copies `resources/` verbatim) with `OFL.txt`; registered via `ATSApplicationFontsPath = fonts` in the bundle, else at runtime with `CTFontManagerRegisterFontsForURL` (process scope) from `Resources/fonts`, `<exe dir>/resources/fonts`, or (debug builds only) the crate's `resources/fonts`; system monospaced font is the fallback. Credit (About panel only): "iA Writer fonts by Information Architects Inc., SIL Open Font License". |
 | Font size | 17 pt (⌘+ / ⌘- step 1 pt, range 12–28) | Headings same size, bold. |
-| Measure | 64 characters | Text column width = 64 × advance of `0` in the body font; centered; min side margin 32 pt. |
+| Measure | 64 characters | Body column width = 64 × advance of `0` in the body font; body column centered in the view. |
+| Gutter | width of `###### ` in the body font (≈ 69 pt at 17 pt) | Reserved left of the body column for hanging markers. Text container width = measure + gutter (fixed, not tracking the view); `textContainerInset.width` = side − gutter where side = centred margin, side ≥ gutter + 24 pt (the column shrinks below that). See `crates/pursion-writes/src/layout.rs`. |
 | Line height | 1.5 × font size | `NSParagraphStyle.lineHeightMultiple = 1.5`; paragraph spacing 0. |
-| Heading marker | hangs in left margin | Negative `firstLineHeadIndent` = width of `## ` so heading text aligns with body. Same for list markers. |
-| Typewriter scroll | caret line at 50% of visible height | Toggle; off by default. |
+| Body paragraph | indented by the gutter | `firstLineHeadIndent = headIndent = gutter` (`TextLayout::body_paragraph_style`, also the default/typing style). |
+| Heading marker | hangs in the gutter | AppKit clamps negative indents to 0, so instead: heading level N gets `firstLineHeadIndent = gutter − width("#"×N + " ")`, `headIndent = gutter` (`TextLayout::heading_paragraph_style(N)`), so heading text aligns with body text. Other markers (list bullets, non-canonical `##  `) use `TextLayout::hanging_paragraph_style(marker, font)`. Apply to the whole paragraph. |
+| Typewriter scroll | caret line at 50% of visible height | Toggle; off by default. `Editor::set_typewriter` sets vertical inset = visible height / 2 − line height / 2 (else 48 pt). Insets are recomputed on the clip view's `NSViewFrameDidChangeNotification` (resize, full screen, sidebar). |
 | Sidebar width | 260 pt, slides over 200 ms ease-out | Hidden by default when window < 900 pt wide. |
 
 Colours (light / dark follow `NSApp.effectiveAppearance`):
@@ -105,3 +107,6 @@ Colours (light / dark follow `NSApp.effectiveAppearance`):
 | POS conjunction | `#14905A` | `#4CC28A` |
 
 Caret width: 2 pt (iA-style thick caret), blinking per system setting.
+`PursionTextView` (`text_view.rs`) widens and colours the macOS 14+
+`NSTextInsertionIndicator` subviews after each caret update, and widens the
+legacy `drawInsertionPointInRect:color:turnedOn:` rect (macOS 13 fallback).
