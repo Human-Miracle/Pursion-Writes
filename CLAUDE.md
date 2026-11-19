@@ -76,6 +76,18 @@ cargo fmt --all
 cargo run -p pursion-writes          # the app (bundle packaging comes later)
 ```
 
+## Running & verifying the UI
+
+- `cargo run -p pursion-writes -- path/to/file.md` opens a file; no argument
+  shows the welcome text. `-NSRequiresAquaSystemAppearance YES` forces light.
+- `screencapture` usually fails for agents (no Screen Recording permission).
+  Use the app's self-snapshot instead:
+  `PURSION_SNAPSHOT=/abs/out.png ./target/debug/pursion-writes &` then wait
+  ~3 s, read the PNG, kill the process. It renders the window's content view
+  (no titlebar, no caret).
+- Startup logs on stderr report the body font and `TextKit 2`. Never call
+  `-[NSTextView layoutManager]`: it silently drops the view to TextKit 1.
+
 ## Commits
 
 - Subject: `<scope>: <imperative summary>` (≤ 72 chars), scope is `core`,

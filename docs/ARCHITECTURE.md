@@ -79,7 +79,7 @@ One font family, one size. Weight is the only typographic variation.
 
 | Token | Value | Notes |
 |---|---|---|
-| Font family | iA Writer Quattro S (default), Duo S, Mono S | Bundled in `Resources/Fonts` with `OFL.txt`; registered via `ATSApplicationFontsPath`. Credit: "iA Writer fonts by Information Architects Inc., SIL OFL 1.1". |
+| Font family | iA Writer Quattro S (default), Duo S, Mono S | Bundled in `Resources/Fonts` with `OFL.txt`; registered via `ATSApplicationFontsPath` in the bundle, else at runtime with `CTFontManagerRegisterFontsForURL` (process scope) from `Resources/Fonts` or `crates/pursion-writes/resources/fonts` (dev); system monospaced font is the fallback. Credit: "iA Writer fonts by Information Architects Inc., SIL OFL 1.1". |
 | Font size | 17 pt (⌘+ / ⌘- step 1 pt, range 12–28) | Headings same size, bold. |
 | Measure | 64 characters | Text column width = 64 × advance of `0` in the body font; centered; min side margin 32 pt. |
 | Line height | 1.5 × font size | `NSParagraphStyle.lineHeightMultiple = 1.5`; paragraph spacing 0. |

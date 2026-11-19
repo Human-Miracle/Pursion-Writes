@@ -1,0 +1,122 @@
+//! The main menu. Items have no explicit target, so their actions travel
+//! the responder chain (first responder -> window -> app), which is how the
+//! standard editing commands reach the NSTextView.
+
+use objc2::rc::Retained;
+use objc2::runtime::Sel;
+use objc2::{sel, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2_foundation::NSString;
+
+use crate::APP_NAME;
+
+/// `NSTextFinderAction::ShowFindInterface`, sent as the item's tag.
+const FIND_SHOW_INTERFACE_TAG: isize = 1;
+
+fn item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str) -> Retained<NSMenuItem> {
+    // SAFETY: `action` is a standard AppKit responder selector; with a nil
+    // target AppKit only sends it to a responder that implements it.
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            Some(action),
+            &NSString::from_str(key),
+        )
+    }
+}
+
+fn item_with_modifiers(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Sel,
+    key: &str,
+    modifiers: NSEventModifierFlags,
+) -> Retained<NSMenuItem> {
+    let item = item(mtm, title, action, key);
+    item.setKeyEquivalentModifierMask(modifiers);
+    item
+}
+
+/// A top-level menu-bar entry holding `items`.
+fn submenu(
+    mtm: MainThreadMarker,
+    title: &str,
+    items: &[Retained<NSMenuItem>],
+) -> (Retained<NSMenuItem>, Retained<NSMenu>) {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+    for item in items {
+        menu.addItem(item);
+    }
+    let top = NSMenuItem::new(mtm);
+    top.setSubmenu(Some(&menu));
+    (top, menu)
+}
+
+pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<NSMenu> {
+    let sep = || NSMenuItem::separatorItem(mtm);
+    let cmd = NSEventModifierFlags::Command;
+    let cmd_opt = NSEventModifierFlags::Command | NSEventModifierFlags::Option;
+    let cmd_shift = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+
+    let (app_item, _) = submenu(
+        mtm,
+        APP_NAME,
+        &[
+            item(
+                mtm,
+                &format!("About {APP_NAME}"),
+                sel!(orderFrontStandardAboutPanel:),
+                "",
+            ),
+            sep(),
+            item(mtm, &format!("Hide {APP_NAME}"), sel!(hide:), "h"),
+            item_with_modifiers(
+                mtm,
+                "Hide Others",
+                sel!(hideOtherApplications:),
+                "h",
+                cmd_opt,
+            ),
+            item(mtm, "Show All", sel!(unhideAllApplications:), ""),
+            sep(),
+            item(mtm, &format!("Quit {APP_NAME}"), sel!(terminate:), "q"),
+        ],
+    );
+
+    let (file_item, _) = submenu(mtm, "File", &[item(mtm, "Close", sel!(performClose:), "w")]);
+
+    let find = item(mtm, "Find…", sel!(performFindPanelAction:), "f");
+    find.setTag(FIND_SHOW_INTERFACE_TAG);
+    let (edit_item, _) = submenu(
+        mtm,
+        "Edit",
+        &[
+            item(mtm, "Undo", sel!(undo:), "z"),
+            item_with_modifiers(mtm, "Redo", sel!(redo:), "z", cmd_shift),
+            sep(),
+            item(mtm, "Cut", sel!(cut:), "x"),
+            item(mtm, "Copy", sel!(copy:), "c"),
+            item(mtm, "Paste", sel!(paste:), "v"),
+            item(mtm, "Select All", sel!(selectAll:), "a"),
+            sep(),
+            find,
+        ],
+    );
+
+    let (window_item, window_menu) = submenu(
+        mtm,
+        "Window",
+        &[
+            item_with_modifiers(mtm, "Minimize", sel!(performMiniaturize:), "m", cmd),
+            item(mtm, "Zoom", sel!(performZoom:), ""),
+        ],
+    );
+    app.setWindowsMenu(Some(&window_menu));
+
+    let main = NSMenu::new(mtm);
+    for top in [app_item, file_item, edit_item, window_item] {
+        main.addItem(&top);
+    }
+    main
+}
