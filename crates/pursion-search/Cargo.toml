@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 pursion-core.workspace = true
 nucleo-matcher.workspace = true
+unicode-segmentation.workspace = true
 
 [lints]
 workspace = true
