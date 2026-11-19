@@ -360,6 +360,9 @@ impl AppDelegate {
         let initial = self.ivars().initial.borrow_mut().take();
         self.load(initial.unwrap_or_else(Document::new_untitled));
         start_autosave_timer();
+        if let Some(editor) = self.editor() {
+            crate::overlay::install(editor);
+        }
         crate::library::restore_on_launch(self);
 
         crate::snapshot::schedule_from_env();

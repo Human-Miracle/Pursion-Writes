@@ -146,6 +146,8 @@ impl Styler {
                 | SpanKind::LinkText => {}
             }
         }
+        // Code and URLs are never coloured by Syntax Highlight.
+        crate::pos::mark_skipped(storage, restyle);
     }
 
     fn grey(&self, storage: &NSTextStorage, range: NSRange) {

@@ -95,6 +95,13 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   alerts answered from a script, and finally closes the window (the app
   quits). Lines ending in `FAIL` are failures. It writes, renames and
   deletes the file, so run it on a scratch copy in its own folder.
+- Writing modes (View menu) take env overrides for snapshots (not
+  persisted): `PURSION_FOCUS=sentence|paragraph`, `PURSION_TYPEWRITER=1`,
+  `PURSION_POS=all|noun,verb,…`, `PURSION_CARET=<utf16 offset>`;
+  `PURSION_OVERLAY_TIMING=1` logs each overlay pass;
+  `PURSION_MODES_SELFTEST=1` checks the overlay rule, times 40 keystrokes
+  per mode (budget 8 ms; try a 1 MB scratch file) and typewriter centring
+  (`modes-selftest:` lines, `FAIL` = failure; it types into the file).
 - File > Open… is ⌘⇧O (⌘O is reserved for the quick switcher); File > Save
   is ⌘S.
 - Library harness (`library.rs`, `switcher.rs`, `search_panel.rs`):

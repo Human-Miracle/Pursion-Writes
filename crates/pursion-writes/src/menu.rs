@@ -118,6 +118,9 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         ],
     );
 
+    // Writing modes (Focus, Typewriter, Syntax Highlight): see overlay.rs.
+    let (view_item, _) = submenu(mtm, "View", &crate::overlay::view_menu_items(mtm));
+
     let (window_item, window_menu) = submenu(
         mtm,
         "Window",
@@ -133,6 +136,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         app_item,
         file_item,
         edit_item,
+        view_item,
         crate::library::go_menu(mtm),
         window_item,
     ] {

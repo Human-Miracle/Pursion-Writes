@@ -13,6 +13,8 @@ mod delegate;
 #[cfg(target_os = "macos")]
 mod editor;
 #[cfg(target_os = "macos")]
+mod focus;
+#[cfg(target_os = "macos")]
 mod fonts;
 #[cfg(target_os = "macos")]
 mod layout;
@@ -23,7 +25,11 @@ mod library_selftest;
 #[cfg(target_os = "macos")]
 mod menu;
 #[cfg(target_os = "macos")]
+mod overlay;
+#[cfg(target_os = "macos")]
 mod palette;
+#[cfg(target_os = "macos")]
+mod pos;
 #[cfg(target_os = "macos")]
 mod search_panel;
 #[cfg(target_os = "macos")]
@@ -40,10 +46,10 @@ mod switcher;
 mod text_view;
 #[cfg(target_os = "macos")]
 mod theme;
+#[cfg(target_os = "macos")]
+mod typewriter;
 
 // Linked now so versions are pinned and resolved; later phases use them.
-#[cfg(target_os = "macos")]
-use objc2_natural_language as _;
 use pursion_search as _;
 
 /// Bundle identifier used in Info.plist and for user defaults.
