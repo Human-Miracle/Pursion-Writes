@@ -15,9 +15,13 @@ mod editor;
 #[cfg(target_os = "macos")]
 mod fonts;
 #[cfg(target_os = "macos")]
+mod fontsize;
+#[cfg(target_os = "macos")]
 mod layout;
 #[cfg(target_os = "macos")]
 mod menu;
+#[cfg(target_os = "macos")]
+mod preview;
 #[cfg(target_os = "macos")]
 mod selftest;
 #[cfg(target_os = "macos")]
@@ -25,11 +29,15 @@ mod session;
 #[cfg(target_os = "macos")]
 mod snapshot;
 #[cfg(target_os = "macos")]
+mod stats;
+#[cfg(target_os = "macos")]
 mod styling;
 #[cfg(target_os = "macos")]
 mod text_view;
 #[cfg(target_os = "macos")]
 mod theme;
+#[cfg(target_os = "macos")]
+mod view;
 
 // Linked now so versions are pinned and resolved; later phases use them.
 #[cfg(target_os = "macos")]

@@ -47,7 +47,8 @@ main > :first-child { margin-top: 0; }
 p, ul, ol, blockquote, pre, table, hr, dl { margin: 1.5em 0 0; }
 h1 + p, h2 + p, h3 + p, h4 + p, h5 + p, h6 + p,
 h1 + ul, h2 + ul, h3 + ul, h1 + ol, h2 + ol, h3 + ol { margin-top: 0; }
-ul, ol { padding-left: 2ch; }
+ul { padding-left: 2ch; }
+ol { padding-left: 3ch; }
 li { margin: 0; }
 li > ul, li > ol, li > p { margin-top: 0; }
 ul:has(> li > input[type="checkbox"]) { list-style: none; padding-left: 0; }

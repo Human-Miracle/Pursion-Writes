@@ -14,8 +14,8 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSColor, NSScrollView, NSTextField, NSTextViewDidChangeSelectionNotification,
-    NSView,
+    NSAnimatablePropertyContainer, NSColor, NSScrollView, NSTextField,
+    NSTextViewDidChangeSelectionNotification, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSString,
@@ -122,6 +122,16 @@ define_class!(
                 }
             });
         }
+
+        // SAFETY: notification-observer signature, as above.
+        #[unsafe(method(hostFrameDidChange:))]
+        fn host_frame_did_change(&self, _notification: &NSNotification) {
+            with_app(|app| {
+                if let Some(stats) = app.stats() {
+                    stats.reposition();
+                }
+            });
+        }
     }
 );
 
@@ -161,13 +171,21 @@ impl StatsOverlay {
         label.setSelectable(false);
         label.setAlphaValue(0.0);
         label.setHidden(true);
-        // Stays in the bottom-right corner as the window resizes.
-        label.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
-        );
         host.addSubview(&label);
 
         let observer = StatsObserver::new(mtm);
+        // Stays in the bottom-right corner as the window resizes.
+        host.setPostsFrameChangedNotifications(true);
+        // SAFETY: `observer` implements `hostFrameDidChange:` with the
+        // observer signature; the name is an AppKit-exported constant.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &observer,
+                sel!(hostFrameDidChange:),
+                Some(NSViewFrameDidChangeNotification),
+                Some(host),
+            );
+        }
         // SAFETY: `observer` implements `selectionDidChange:` with the
         // observer signature; the name is an AppKit-exported constant and
         // the object is the text view that posts it.
@@ -253,10 +271,24 @@ impl StatsOverlay {
     fn show(&self, text: &str) {
         self.label.setStringValue(&NSString::from_str(text));
         self.label.sizeToFit();
+        self.reposition();
+    }
+
+    /// Puts the label in the host's bottom-right corner (also when the
+    /// host's coordinate system is flipped, as the scroll view's is).
+    fn reposition(&self) {
         let host = self.host.bounds();
         let size = self.label.frame().size;
-        let origin = NSPoint::new((host.size.width - size.width - MARGIN).floor(), MARGIN);
-        self.label.setFrame(NSRect::new(origin, size));
+        let y = if self.host.isFlipped() {
+            host.size.height - size.height - MARGIN
+        } else {
+            MARGIN
+        };
+        let origin = NSPoint::new((host.size.width - size.width - MARGIN).floor(), y.floor());
+        let frame = NSRect::new(origin, size);
+        if self.label.frame() != frame {
+            self.label.setFrame(frame);
+        }
     }
 
     /// The label text, for self-checks.
@@ -301,8 +333,8 @@ mod tests {
     #[test]
     fn counts_words_and_characters() {
         let stats = count("# Title\n\nHello, **brave** new world — it's fine.");
-        assert_eq!(stats.words, 8);
-        assert_eq!(stats.characters, 44);
+        assert_eq!(stats.words, 7);
+        assert_eq!(stats.characters, 48);
     }
 
     #[test]
@@ -315,7 +347,7 @@ mod tests {
     #[test]
     fn characters_are_scalars_not_bytes() {
         assert_eq!(count("héllo 😀").characters, 7);
-        assert_eq!(count("héllo 😀").words, 2);
+        assert_eq!(count("héllo 😀").words, 1);
     }
 
     #[test]

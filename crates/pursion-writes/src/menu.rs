@@ -116,6 +116,35 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         ],
     );
 
+    // View: preview, font size, stats, full screen. `togglePreview:` and
+    // friends are implemented by `AppDelegate` (see `view.rs`).
+    let cmd_ctrl = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
+    // ⌘+ is ⌘⇧= on most keyboards: a hidden-until-Shift alternate of ⌘=.
+    let bigger_alt = item_with_modifiers(mtm, "Bigger", sel!(fontBigger:), "+", cmd_shift);
+    bigger_alt.setAlternate(true);
+    let (view_item, _) = submenu(
+        mtm,
+        "View",
+        &[
+            item(mtm, "Preview", sel!(togglePreview:), "r"),
+            sep(),
+            item(mtm, "Bigger", sel!(fontBigger:), "="),
+            bigger_alt,
+            item(mtm, "Smaller", sel!(fontSmaller:), "-"),
+            item(mtm, "Actual Size", sel!(fontActual:), "0"),
+            sep(),
+            item_with_modifiers(mtm, "Show Stats", sel!(toggleStats:), "i", cmd_opt),
+            sep(),
+            item_with_modifiers(
+                mtm,
+                "Enter Full Screen",
+                sel!(toggleFullScreen:),
+                "f",
+                cmd_ctrl,
+            ),
+        ],
+    );
+
     let (window_item, window_menu) = submenu(
         mtm,
         "Window",
@@ -127,7 +156,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
     app.setWindowsMenu(Some(&window_menu));
 
     let main = NSMenu::new(mtm);
-    for top in [app_item, file_item, edit_item, window_item] {
+    for top in [app_item, file_item, edit_item, view_item, window_item] {
         main.addItem(&top);
     }
     main

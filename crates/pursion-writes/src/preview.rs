@@ -20,7 +20,7 @@
 //! editor inside other chrome (e.g. a sidebar).
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -54,7 +54,11 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 pub fn base64(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         let sextet = |shift: u32| char::from(BASE64[((n >> shift) & 63) as usize]);
         out.push(sextet(18));
@@ -116,6 +120,120 @@ pub fn link_action(url: &str, base: &str) -> LinkAction {
         LinkAction::Stay
     } else {
         LinkAction::OpenExternally
+    }
+}
+
+// ----- Local images ------------------------------------------------------------
+
+/// Largest local image that is embedded into the page.
+const MAX_EMBED_BYTES: u64 = 25 * 1024 * 1024;
+
+/// MIME type for an image file name, by extension.
+fn image_mime(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "ico" => "image/x-icon",
+        "heic" => "image/heic",
+        "avif" => "image/avif",
+        _ => return None,
+    })
+}
+
+/// Decodes `%XX` escapes (invalid ones are kept as they are).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = |b: u8| char::from(b).to_digit(16);
+            if let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).and_then(|&b| hex(b)),
+                bytes.get(i + 2).and_then(|&b| hex(b)),
+            ) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The file an `<img src>` value points to, or `None` for remote, `data:`
+/// and other non-file sources.
+fn local_image_path(src: &str, base: &Path) -> Option<PathBuf> {
+    let src = src.replace("&amp;", "&");
+    let src = src.strip_prefix("file://").unwrap_or(&src);
+    if src.is_empty() || src.starts_with('#') || src.starts_with("//") {
+        return None;
+    }
+    // A scheme such as `https:` or `data:` (letters before the first colon).
+    if let Some((scheme, _)) = src.split_once(':') {
+        if scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+    }
+    let path = PathBuf::from(percent_decode(src.split(['?', '#']).next().unwrap_or(src)));
+    Some(if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    })
+}
+
+/// Replaces every local `<img src="...">` by an inline `data:` URI.
+///
+/// The web content process cannot read files through a `loadHTMLString`
+/// page, and a read-access grant would open whole folders to the page, so
+/// images that exist next to the document (or at an absolute path) are
+/// embedded instead. Remote images and unreadable files stay untouched.
+pub fn embed_local_images(html: &str, base: &Path) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(tag_start) = rest.find("<img ") {
+        let (before, tag_and_after) = rest.split_at(tag_start);
+        out.push_str(before);
+        let tag_end = tag_and_after
+            .find('>')
+            .map_or(tag_and_after.len(), |i| i + 1);
+        let (tag, after) = tag_and_after.split_at(tag_end);
+        out.push_str(&embed_in_tag(tag, base));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn embed_in_tag(tag: &str, base: &Path) -> String {
+    const KEY: &str = " src=\"";
+    let Some(start) = tag.find(KEY).map(|i| i + KEY.len()) else {
+        return tag.to_owned();
+    };
+    let Some(len) = tag[start..].find('"') else {
+        return tag.to_owned();
+    };
+    let src = &tag[start..start + len];
+    let data_uri = local_image_path(src, base).and_then(|path| {
+        let mime = image_mime(&path.to_string_lossy())?;
+        if std::fs::metadata(&path).ok()?.len() > MAX_EMBED_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        Some(format!("data:{mime};base64,{}", base64(&bytes)))
+    });
+    match data_uri {
+        Some(uri) => format!("{}{uri}{}", &tag[..start], &tag[start + len..]),
+        None => tag.to_owned(),
     }
 }
 
@@ -312,16 +430,18 @@ impl Preview {
         self.pending_fraction
             .set(editor_fraction(&editor.text_view, &self.host));
         let text = editor.text_view.string().to_string();
-        let html = page(
-            &pursion_style::to_html(&text),
-            &font_faces(),
-            editor.layout().font_size,
-        );
         // Images and links resolve relative to the document's folder.
-        let base_url = app
+        let folder = app
             .document_path()
-            .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
-            .map(|dir| NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir), true));
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let mut fragment = pursion_style::to_html(&text);
+        if let Some(folder) = &folder {
+            fragment = embed_local_images(&fragment, folder);
+        }
+        let html = page(&fragment, &font_faces(), editor.layout().font_size);
+        let base_url = folder.map(|dir| {
+            NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true)
+        });
         *self.nav.ivars().base.borrow_mut() = base_url
             .as_ref()
             .and_then(|u| u.absoluteString())
@@ -431,7 +551,7 @@ pub fn show_from_env(app: &AppDelegate) {
 }
 
 /// The editor's scroll position as a fraction of its scrollable height.
-fn editor_fraction(text_view: &NSTextView, host: &NSScrollView) -> f64 {
+pub fn editor_fraction(text_view: &NSTextView, host: &NSScrollView) -> f64 {
     let clip = host.contentView();
     scroll_fraction(
         clip.bounds().origin.y,
@@ -441,7 +561,7 @@ fn editor_fraction(text_view: &NSTextView, host: &NSScrollView) -> f64 {
 }
 
 /// Scrolls the editor to `fraction` of its scrollable height.
-fn scroll_editor(text_view: &NSTextView, host: &NSScrollView, fraction: f64) {
+pub fn scroll_editor(text_view: &NSTextView, host: &NSScrollView, fraction: f64) {
     let clip = host.contentView();
     let y = scroll_offset(
         fraction,
@@ -519,6 +639,51 @@ mod tests {
             link_action("file:///elsewhere/#x", base),
             LinkAction::OpenExternally
         );
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+        assert_eq!(percent_decode("caf%C3%A9"), "café");
+    }
+
+    #[test]
+    fn image_sources_resolve_against_the_document_folder() {
+        let base = Path::new("/notes");
+        assert_eq!(
+            local_image_path("pics/a%20b.png", base),
+            Some(PathBuf::from("/notes/pics/a b.png"))
+        );
+        assert_eq!(
+            local_image_path("/abs/x.png?v=1", base),
+            Some(PathBuf::from("/abs/x.png"))
+        );
+        assert_eq!(
+            local_image_path("file:///abs/x.png", base),
+            Some(PathBuf::from("/abs/x.png"))
+        );
+        assert_eq!(local_image_path("https://x.test/a.png", base), None);
+        assert_eq!(local_image_path("data:image/png;base64,AA", base), None);
+        assert_eq!(local_image_path("//cdn.test/a.png", base), None);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)] // Test code.
+    fn local_images_are_embedded_and_others_left_alone() {
+        let dir = std::env::temp_dir().join(format!("pursion-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a b.png"), b"foobar").unwrap();
+        let html = "<p><img src=\"a%20b.png\" alt=\"x\" /> <img src=\"missing.png\" /> \
+                    <img src=\"https://x.test/r.png\" /> <img src=\"notes.txt\" /></p>";
+        let out = embed_local_images(html, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(out.contains("<img src=\"data:image/png;base64,Zm9vYmFy\" alt=\"x\" />"));
+        assert!(out.contains("<img src=\"missing.png\" />"));
+        assert!(out.contains("<img src=\"https://x.test/r.png\" />"));
+        assert!(out.contains("<img src=\"notes.txt\" />"));
+        assert_eq!(embed_local_images("no images", &dir), "no images");
     }
 
     #[test]

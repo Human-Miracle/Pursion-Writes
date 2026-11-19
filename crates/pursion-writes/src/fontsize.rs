@@ -64,7 +64,8 @@ pub fn stored() -> f64 {
 
 /// Persists `size`.
 pub fn store(size: f64) {
-    NSUserDefaults::standardUserDefaults().setDouble_forKey(size, &NSString::from_str(DEFAULTS_KEY));
+    NSUserDefaults::standardUserDefaults()
+        .setDouble_forKey(size, &NSString::from_str(DEFAULTS_KEY));
 }
 
 /// One lazily built `T` per font size, plus a "current" selection. All
