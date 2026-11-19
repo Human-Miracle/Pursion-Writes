@@ -49,27 +49,6 @@ thread_local! {
 /// Schedules the self-test if `PURSION_SELFTEST` is set. Edits run at
 /// 0.4 s; undo/redo run on a later tick so the typing undo group is closed.
 pub fn schedule_from_env() {
-    if std::env::var_os("PURSION_EXPERIMENT").is_some() {
-        after(0.3, || with_app(|app| {
-            let tlm = app.editor().unwrap().text_view.textLayoutManager().unwrap();
-            crate::overlay::add_red(&tlm, NSRange::new(10, 10));
-            crate::overlay::add_red(&tlm, NSRange::new(300, 10));
-            crate::overlay::dump(&tlm, "before");
-            insert(app, 0, "XXXXX");
-            crate::overlay::dump(&tlm, "after-sync");
-        }));
-        after(0.6, || with_app(|app| {
-            let tlm = app.editor().unwrap().text_view.textLayoutManager().unwrap();
-            crate::overlay::dump(&tlm, "after-tick");
-            insert(app, 305, "YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY");
-            crate::overlay::dump(&tlm, "after-insert-in-para2");
-        }));
-        after(0.9, || with_app(|app| {
-            let tlm = app.editor().unwrap().text_view.textLayoutManager().unwrap();
-            crate::overlay::dump(&tlm, "after-tick2");
-        }));
-        return;
-    }
     if std::env::var_os(ENV_VAR).is_none() {
         return;
     }

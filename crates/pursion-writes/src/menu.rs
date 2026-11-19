@@ -116,6 +116,9 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         ],
     );
 
+    // Writing modes (Focus, Typewriter, Syntax Highlight): see overlay.rs.
+    let (view_item, _) = submenu(mtm, "View", &crate::overlay::view_menu_items(mtm));
+
     let (window_item, window_menu) = submenu(
         mtm,
         "Window",
@@ -127,7 +130,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
     app.setWindowsMenu(Some(&window_menu));
 
     let main = NSMenu::new(mtm);
-    for top in [app_item, file_item, edit_item, window_item] {
+    for top in [app_item, file_item, edit_item, view_item, window_item] {
         main.addItem(&top);
     }
     main

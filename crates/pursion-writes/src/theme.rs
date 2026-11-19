@@ -41,7 +41,7 @@ impl Theme {
     }
 }
 
-fn srgb(hex: u32, alpha: f64) -> Retained<NSColor> {
+pub(crate) fn srgb(hex: u32, alpha: f64) -> Retained<NSColor> {
     let channel = |shift: u32| f64::from((hex >> shift) & 0xFF) / 255.0;
     NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), alpha)
 }
@@ -59,7 +59,7 @@ fn is_dark(appearance: &NSAppearance) -> bool {
 
 /// A colour that AppKit re-resolves whenever the effective appearance
 /// changes (`+[NSColor colorWithName:dynamicProvider:]`, macOS 10.15+).
-fn dynamic(light: Retained<NSColor>, dark: Retained<NSColor>) -> Retained<NSColor> {
+pub(crate) fn dynamic(light: Retained<NSColor>, dark: Retained<NSColor>) -> Retained<NSColor> {
     let provider = RcBlock::new(
         move |appearance: NonNull<NSAppearance>| -> NonNull<NSColor> {
             // SAFETY: AppKit passes a valid NSAppearance that outlives the call.

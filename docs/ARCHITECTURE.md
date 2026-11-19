@@ -48,14 +48,28 @@ Editing loop (main thread; `crates/pursion-writes/src/delegate.rs`):
    (Save… / Don't Save / Cancel) before user edits could be lost.
    Every edit also compares `Document::utf16_len()` (O(1), maintained
    incrementally) with `NSTextStorage.length` and resyncs on a mismatch.
-5. Focus mode: on selection change, `focus_range(text, caret, unit)` gives
-   the undimmed range; everything else gets the dimmed foreground colour
-   (applied as temporary layout attributes / rendering attributes so it never
-   touches the document's styling).
-6. POS highlighting: app runs `NLTagger` (lexical class) off the main
-   thread on a text snapshot tagged with `generation`; converts tags with
-   `PartOfSpeech::from_nl_tag`; applies `PosSpan`s as rendering attributes if
-   the generation still matches.
+5. Writing modes (`overlay.rs`): one overlay pass owns every foreground
+   override, applied as TextKit 2 rendering attributes
+   (`NSTextLayoutManager add/removeRenderingAttribute`), never storage
+   attributes, so modes never touch the document, its styling or undo.
+   Rule: dimmed outside the focus range (Focus Mode), else the POS colour
+   (enabled class), else no override. The pass runs synchronously on every
+   selection change (so before the frame is drawn), plus a queued pass
+   after each storage edit and on scroll.
+   * Focus (⌘D): `focus_range` on the caret's paragraph only (`focus.rs`;
+     long paragraphs windowed) -> dim `[0, focus)` and `[focus, len)`.
+     Focus Mode also turns on typewriter centring while active.
+   * Typewriter (⌘T, `typewriter.rs`): the caret line (TextKit 2 segment
+     rect) is scrolled to the vertical centre with a 0.12 s ease-out clip
+     view animation; the shell's typewriter insets let the first/last lines
+     get there.
+6. POS highlighting (`pos.rs`): `NLTagger` (lexical class) on the **main
+   thread, on demand**: the edited paragraph, the focus range, and
+   paragraphs scrolling into view (a set of tagged ranges moves with
+   edits). A paragraph tags in well under 1 ms, so there is no snapshot /
+   generation round trip and no stale-result flash while typing. Code
+   spans, code blocks and URLs are marked by the styler's restyle with a
+   `PursionSkipPartsOfSpeech` storage attribute and skipped.
 
 Preview (⌘R): `pursion_style::to_html(text)` -> fragment wrapped in a page
 with the preview CSS -> `WKWebView` (the only web view in the app).
@@ -78,7 +92,6 @@ All ranges crossing into the app are `Utf16Range` (UTF-16 code units, maps
 | Main (AppKit) | all `NS*` objects, `Document`, `Highlighter`, `Autosaver`, `FuzzyMatcher` | — |
 | `notify` watcher thread | `VaultWatcher` callback | `dispatch2` main-queue async |
 | `pursion-index` thread | `SearchIndex`, `LinkGraph` (`IndexWorker`) | reply callback -> main-queue async |
-| GCD background queue | NLTagger POS pass on a text snapshot | main-queue async, `generation`-checked |
 
 Rules:
 
