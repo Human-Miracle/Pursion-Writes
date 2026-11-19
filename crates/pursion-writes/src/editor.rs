@@ -21,6 +21,7 @@ use objc2_foundation::{
     NSAttributedString, NSDictionary, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
+use crate::fontsize::Slots;
 use crate::layout::TextLayout;
 use crate::styling::{body_attributes, Attributes};
 use crate::text_view::PursionTextView;
@@ -32,8 +33,9 @@ const UNBOUNDED: f64 = f32::MAX as f64;
 pub struct Editor {
     pub scroll_view: Retained<NSScrollView>,
     pub text_view: Retained<PursionTextView>,
-    /// Measure, gutter, line height and the shared paragraph styles.
-    layout: TextLayout,
+    /// Measure, gutter, line height and the shared paragraph styles, one
+    /// per font size (see [`crate::fontsize`]).
+    layout: Slots<TextLayout>,
     /// Typewriter mode: caret line kept at 50% of the visible height.
     typewriter: Cell<bool>,
 }
@@ -56,7 +58,8 @@ impl Editor {
             .contentView()
             .setPostsFrameChangedNotifications(true);
         let content = scroll_view.contentSize();
-        let layout = TextLayout::new(font);
+        let layout = Slots::new(font.pointSize(), TextLayout::new(font));
+        let layout_now = layout.current();
 
         // Explicit TextKit 2 (macOS 12+). `initWithFrame:` is also TK2 on
         // macOS 13+, but being explicit documents intent.
@@ -76,7 +79,7 @@ impl Editor {
             // tracking the view would make the column as wide as the window.
             container.setWidthTracksTextView(false);
             container.setContainerSize(NSSize::new(
-                layout.column(content.width).container_width,
+                layout_now.column(content.width).container_width,
                 UNBOUNDED,
             ));
             // Measure is exact: no extra padding inside the column.
@@ -93,7 +96,7 @@ impl Editor {
         text_view.setUsesFindBar(true);
 
         // Look.
-        let paragraph = layout.body_paragraph_style();
+        let paragraph = layout_now.body_paragraph_style();
         let attributes = body_attributes(font, paragraph, theme);
         text_view.setFont(Some(font));
         text_view.setTextColor(Some(&theme.text));
@@ -168,7 +171,24 @@ impl Editor {
     /// Measure, gutter and paragraph styles, for applying `StyleSpan`s
     /// (e.g. `editor.layout().heading_paragraph_style(level)`).
     pub fn layout(&self) -> &TextLayout {
-        &self.layout
+        self.layout.current()
+    }
+
+    /// Switches to the layout for `font`'s size (building it on first use)
+    /// and re-applies everything that depends on it: default paragraph
+    /// style, container width and insets. The caller restyles the text and
+    /// sets the typing attributes ([`Editor::set_body_attributes`]).
+    pub fn set_font(&self, font: &NSFont) {
+        self.layout
+            .select(font.pointSize(), || TextLayout::new(font));
+        self.text_view
+            .setDefaultParagraphStyle(Some(self.layout().body_paragraph_style()));
+        self.refresh_insets();
+    }
+
+    /// Typing attributes for new text (the body font, style and colour).
+    pub fn set_body_attributes(&self, attributes: &Attributes) {
+        set_typing_attributes(&self.text_view, attributes);
     }
 
     /// The scroll view's clip view; its frame-change notifications drive
@@ -201,7 +221,7 @@ impl Editor {
     /// resize, full screen, sidebar toggle); only changed values are set.
     pub fn update_insets(&self, typewriter: bool) {
         let visible = self.scroll_view.contentSize();
-        let column = self.layout.column(visible.width);
+        let column = self.layout().column(visible.width);
         // SAFETY: plain getter; the container is owned by the text view.
         if let Some(container) = unsafe { self.text_view.textContainer() } {
             if container.size().width != column.container_width {
@@ -210,7 +230,7 @@ impl Editor {
         }
         let inset = NSSize::new(
             column.inset_x,
-            self.layout.vertical_inset(visible.height, typewriter),
+            self.layout().vertical_inset(visible.height, typewriter),
         );
         if self.text_view.textContainerInset() != inset {
             self.text_view.setTextContainerInset(inset);

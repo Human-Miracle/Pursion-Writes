@@ -25,6 +25,7 @@ use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSNumber, NSRange, N
 use pursion_core::text::{utf16_to_byte, Utf16Cursor, Utf16Range};
 use pursion_style::{Restyle, SpanKind};
 
+use crate::fontsize::Slots;
 use crate::layout::{heading_marker, TextLayout};
 use crate::theme::Theme;
 
@@ -34,20 +35,19 @@ pub type Attributes = NSDictionary<NSAttributedStringKey, AnyObject>;
 const BOLD: usize = 1;
 const ITALIC: usize = 2;
 
-pub struct Styler {
+/// Everything the styler derives from the body font size.
+struct StyleSet {
     /// Body font + body paragraph style + text colour.
     body: Retained<Attributes>,
     /// Regular, bold, italic, bold italic faces of the body family.
     fonts: [Retained<NSFont>; 4],
-    syntax: Retained<NSColor>,
-    strike: Retained<NSNumber>,
     /// Hanging paragraph styles for non-canonical markers (`- `, `12. `,
     /// `  ## `), keyed by the marker text. Markers repeat, so this stays small.
     hanging: RefCell<HashMap<String, Retained<NSParagraphStyle>>>,
 }
 
-impl Styler {
-    pub fn new(mtm: MainThreadMarker, font: &NSFont, layout: &TextLayout, theme: &Theme) -> Self {
+impl StyleSet {
+    fn new(mtm: MainThreadMarker, font: &NSFont, layout: &TextLayout, theme: &Theme) -> Self {
         let manager = NSFontManager::sharedFontManager(mtm);
         let bold = face(&manager, font, "Bold", NSFontTraitMask::BoldFontMask);
         let italic = face(&manager, font, "Italic", NSFontTraitMask::ItalicFontMask);
@@ -60,15 +60,43 @@ impl Styler {
         Self {
             body: body_attributes(font, layout.body_paragraph_style(), theme),
             fonts: [font.retain(), bold, italic, bold_italic],
-            syntax: theme.syntax.clone(),
-            strike: NSNumber::new_isize(NSUnderlineStyle::Single.0),
             hanging: RefCell::new(HashMap::new()),
         }
+    }
+}
+
+pub struct Styler {
+    mtm: MainThreadMarker,
+    theme: Theme,
+    /// One face set per font size (see [`crate::fontsize`]).
+    sets: Slots<StyleSet>,
+    syntax: Retained<NSColor>,
+    strike: Retained<NSNumber>,
+}
+
+impl Styler {
+    pub fn new(mtm: MainThreadMarker, font: &NSFont, layout: &TextLayout, theme: &Theme) -> Self {
+        Self {
+            mtm,
+            theme: theme.clone(),
+            sets: Slots::new(font.pointSize(), StyleSet::new(mtm, font, layout, theme)),
+            syntax: theme.syntax.clone(),
+            strike: NSNumber::new_isize(NSUnderlineStyle::Single.0),
+        }
+    }
+
+    /// Switches to the faces and paragraph styles for `font`'s size
+    /// (built on first use). `layout` must be the layout for that size.
+    /// The caller restyles the text afterwards.
+    pub fn set_font(&self, font: &NSFont, layout: &TextLayout) {
+        self.sets.select(font.pointSize(), || {
+            StyleSet::new(self.mtm, font, layout, &self.theme)
+        });
     }
 
     /// Body attributes, also used as the text view's typing attributes.
     pub fn body_attributes(&self) -> &Attributes {
-        &self.body
+        &self.sets.current().body
     }
 
     /// Applies `restyle` to `storage`, whose string must equal `text`.
@@ -87,7 +115,7 @@ impl Styler {
             NSRange::new(start, r.end.min(total) - start)
         };
         // SAFETY: `body` maps attribute keys to correctly typed values.
-        unsafe { storage.setAttributes_range(Some(&self.body), clamp(restyle.range)) };
+        unsafe { storage.setAttributes_range(Some(self.body_attributes()), clamp(restyle.range)) };
         // Spans are sorted by start, so one forward cursor finds every
         // marker's text in a single pass over `text` (O(n) per restyle).
         let mut markers = MarkerReader::new(text);
@@ -173,7 +201,7 @@ impl Styler {
             unsafe {
                 storage.addAttribute_value_range(
                     NSFontAttributeName,
-                    &self.fonts[index],
+                    &self.sets.current().fonts[index],
                     NSRange::new(at, run_end - at),
                 );
             }
@@ -194,17 +222,20 @@ impl Styler {
     /// Which of our four faces `font` is (unknown fonts count as regular).
     fn font_index(&self, font: Option<&AnyObject>) -> usize {
         let Some(font) = font else { return 0 };
-        self.fonts
+        self.sets
+            .current()
+            .fonts
             .iter()
             .position(|f| std::ptr::eq(font, (&**f as &NSFont).as_ref()))
             .unwrap_or(0)
     }
 
     fn hanging_style(&self, marker: &str, layout: &TextLayout) -> Retained<NSParagraphStyle> {
-        let mut cache = self.hanging.borrow_mut();
+        let set = self.sets.current();
+        let mut cache = set.hanging.borrow_mut();
         cache
             .entry(marker.to_owned())
-            .or_insert_with(|| layout.hanging_paragraph_style(marker, &self.fonts[0]))
+            .or_insert_with(|| layout.hanging_paragraph_style(marker, &set.fonts[0]))
             .clone()
     }
 }

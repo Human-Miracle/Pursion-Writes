@@ -34,7 +34,7 @@ const FONT_DIR_NAME: &str = "fonts";
 /// 2. `<exe dir>/resources/fonts` (copied next to a bare binary),
 /// 3. debug builds only: the crate's `resources/fonts` (`cargo run`).
 ///    Release binaries must not depend on the build machine's paths.
-fn font_dirs() -> Vec<PathBuf> {
+pub(crate) fn font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(res) = NSBundle::mainBundle().resourcePath() {
         dirs.push(PathBuf::from(res.to_string()).join(FONT_DIR_NAME));
