@@ -101,3 +101,5 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
 ## Docs
 
 - `docs/ARCHITECTURE.md` — data flow, threading model, design tokens.
+
+- AppKit/objc2 pitfalls: see docs/OBJC2_NOTES.md before editing pursion-writes.

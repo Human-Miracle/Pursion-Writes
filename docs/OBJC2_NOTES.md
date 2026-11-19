@@ -1,0 +1,19 @@
+# objc2 / AppKit notes (from the Phase 0 spike)
+
+Read before touching crates/pursion-writes.
+
+- The objc2 0.6.5 class macro is define_class! with #[unsafe(super(NSObject))], #[thread_kind = MainThreadOnly], #[name = ...] and #[ivars = T]. Construct with Self::alloc(mtm).set_ivars(..) and then unsafe { msg_send![super(this), init] }. Delegate methods take #[unsafe(method(sel:))] inside 'unsafe impl NSApplicationDelegate/NSWindowDelegate for X {}' blocks, and a bool return is bridged to BOOL automatically.
+- NSAttributedStringKey is exported from objc2_foundation, not objc2_app_kit. The attribute-name statics (NSFontAttributeName etc.), NSAppearanceName*, and NSFontWeightRegular are extern statics, so reading them needs unsafe.
+- Many setters that take generic dictionaries are unsafe fn: setTypingAttributes, setSelectedTextAttributes, NSString::sizeWithAttributes (an NSStringDrawing trait import is needed), NSAttributedString::initWithString_attributes and NSBitmapImageRep::representationUsingType_properties. The same goes for NSMenuItem::initWithTitle_action_keyEquivalent, NSWindow::initWithContentRect_styleMask_backing_defer, NSWindow::setReleasedWhenClosed, NSTextView::textStorage() and textContainer().
+- Always call window.setReleasedWhenClosed(false) on programmatically created NSWindows that are held in Retained. Otherwise closing the window double-frees it.
+- NSApplication holds its delegate weakly, and the window holds its delegate weakly too. Keep the Retained delegate alive (it lives on main()'s stack across app.run()).
+- Never call -[NSTextView layoutManager]. It silently and permanently switches the view to TextKit 1. Use textLayoutManager() and textContentStorage, and check textLayoutManager().is_some() to assert TextKit 2. textStorage() is still fine for bulk setAttributedString.
+- NSColor::colorWithName_dynamicProvider takes a block that returns NonNull<NSColor> at +0. Capture Retained light and dark colours in the RcBlock closure and return NonNull::from(&*color). Detect dark mode with appearance.bestMatchFromAppearancesWithNames([Aqua, DarkAqua]).
+- CTFontManagerRegisterFontsForURL (objc2-core-text, CTFontManager feature) takes &CFURL. Build the URL with objc2_core_foundation::CFURL::from_file_path, which needs that crate's std+CFURL features (the default features include them). On failure the CFError is +1, so wrap it in CFRetained::from_raw. Treat error code 105 (already registered) as success, because a bundle that uses ATSApplicationFontsPath will already have the font registered.
+- The PostScript name of the body face is 'iAWriterQuattroS-Regular'. NSFont::fontWithName_size returns None until registration succeeds, and the code falls back to monospacedSystemFontOfSize_weight.
+- NSTimer::scheduledTimerWithTimeInterval_repeats_block is unsafe and requires a Send-safe block. Capture only Send data and re-acquire MainThreadMarker::new() inside the block.
+- activateIgnoringOtherApps is deprecated, but its replacement activate() requires macOS 14, so with a macOS 13 minimum use #[allow(deprecated)].
+- screencapture fails for agents ('could not create image from display', meaning there is no Screen Recording permission). Use the app's built-in PURSION_SNAPSHOT=/abs/out.png env var instead. It renders the first window's contentView with cacheDisplayInRect after 1s and does not include the titlebar or the caret.
+- Cocoa parses '-Key value' argv pairs as NSUserDefaults (e.g. -NSRequiresAquaSystemAppearance YES forces light mode). The file-argument parser skips these pairs and -psn_ args.
+- Set textContainer.lineFragmentPadding = 0 so that the 64x'0' measure is exact. Centring uses textContainerInset.width, which is applied on both sides. Recompute it in windowDidResize: and only set it when the value has changed.
+- Even in a bash command that does other work, use 'sleep N' inside the same compound command. A standalone foreground sleep is blocked by the harness.
