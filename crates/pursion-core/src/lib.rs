@@ -19,9 +19,9 @@ pub mod vault;
 pub mod watch;
 
 pub use autosave::{AutosavePolicy, Autosaver};
-pub use document::{DiskState, Document, ExternalChange};
+pub use document::{conflict_copy_path, DiskState, Document, ExternalChange};
 pub use error::{CoreError, Result};
 pub use save::atomic_write;
 pub use text::{TextEdit, Utf16Range};
 pub use vault::{Vault, VaultEntry};
-pub use watch::{VaultEvent, VaultWatcher};
+pub use watch::{RecursiveMode, VaultEvent, VaultWatcher};

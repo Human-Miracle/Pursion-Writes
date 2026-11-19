@@ -12,6 +12,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -29,14 +30,17 @@ pub struct DiskState {
     pub modified: Option<SystemTime>,
     pub len: u64,
     pub hash: u64,
+    /// `(device, inode)` of the file, to recognise it after a rename.
+    pub id: Option<(u64, u64)>,
 }
 
 impl DiskState {
-    fn of(bytes: &[u8], modified: Option<SystemTime>) -> Self {
+    fn of(bytes: &[u8], meta: Option<&fs::Metadata>) -> Self {
         Self {
-            modified,
+            modified: meta.and_then(|m| m.modified().ok()),
             len: bytes.len() as u64,
             hash: content_hash(bytes),
+            id: meta.map(file_id),
         }
     }
 }
@@ -58,6 +62,9 @@ pub enum ExternalChange {
 pub struct Document {
     path: Option<PathBuf>,
     text: String,
+    /// `text` length in UTF-16 units, kept up to date on every change so
+    /// the app can compare it with `NSTextStorage.length` in O(1).
+    utf16_len: usize,
     dirty: bool,
     generation: u64,
     disk: Option<DiskState>,
@@ -72,6 +79,7 @@ impl Document {
         Self {
             path: None,
             text: String::new(),
+            utf16_len: 0,
             dirty: false,
             generation: 0,
             disk: None,
@@ -88,6 +96,7 @@ impl Document {
         let (text, disk, had_bom) = read_disk(&path)?;
         Ok(Self {
             path: Some(path),
+            utf16_len: text::utf16_len(&text),
             text,
             dirty: false,
             generation: 0,
@@ -105,8 +114,9 @@ impl Document {
     }
 
     /// Length in UTF-16 units; equals `NSTextStorage.length` when in sync.
+    /// O(1): maintained incrementally.
     pub fn utf16_len(&self) -> usize {
-        text::utf16_len(&self.text)
+        self.utf16_len
     }
 
     /// True if there are edits not yet written to disk.
@@ -128,16 +138,20 @@ impl Document {
     pub fn replace_range(&mut self, range: Utf16Range, replacement: &str) -> Result<TextEdit> {
         let bytes = text::utf16_range_to_bytes(&self.text, range)?;
         self.text.replace_range(bytes, replacement);
+        let new_len = text::utf16_len(replacement);
+        // `range` was validated against the text, so it fits.
+        self.utf16_len = self.utf16_len.saturating_sub(range.len()) + new_len;
         self.touch();
         Ok(TextEdit {
             old: range,
-            new_len: text::utf16_len(replacement),
+            new_len,
         })
     }
 
     /// Replaces the whole text (e.g. after an external reload the user accepted
     /// while keeping the document dirty). Marks the document dirty.
     pub fn set_text(&mut self, text: String) {
+        self.utf16_len = text::utf16_len(&text);
         self.text = text;
         self.touch();
     }
@@ -181,6 +195,30 @@ impl Document {
         self.path = Some(canonical_for_write(&path.into()));
     }
 
+    /// After the file vanished from its path: the candidate that is the same
+    /// file (same device and inode as when we last read or wrote it), i.e.
+    /// where it was renamed or moved to. `None` if the document has no
+    /// known file identity or no candidate matches.
+    pub fn locate_moved(&self, candidates: &[PathBuf]) -> Option<PathBuf> {
+        let id = self.disk.as_ref()?.id?;
+        candidates
+            .iter()
+            .filter(|c| self.path.as_deref() != Some(c.as_path()))
+            .find(|c| fs::metadata(c).is_ok_and(|m| m.is_file() && file_id(&m) == id))
+            .cloned()
+    }
+
+    /// Writes `text` next to the document as
+    /// `<stem> (conflict <stamp>).<ext>` (see [`conflict_copy_path`]), so the
+    /// losing side of a save conflict is never thrown away. Returns the
+    /// path written. Errors for untitled documents.
+    pub fn save_conflict_copy(&self, text: &str, stamp: &str) -> Result<PathBuf> {
+        let path = self.path.as_deref().ok_or(CoreError::Untitled)?;
+        let copy = conflict_copy_path(path, stamp);
+        atomic_write(&copy, text.as_bytes())?;
+        Ok(copy)
+    }
+
     /// Compares the disk with the last known state. Cheap when unchanged
     /// (one read + hash). Untitled documents always report `Unchanged`.
     pub fn check_external_change(&self) -> Result<ExternalChange> {
@@ -206,6 +244,7 @@ impl Document {
     pub fn reload(&mut self) -> Result<()> {
         let path = self.path.clone().ok_or(CoreError::Untitled)?;
         let (text, disk, had_bom) = read_disk(&path)?;
+        self.utf16_len = text::utf16_len(&text);
         self.text = text;
         self.disk = Some(disk);
         self.had_bom = had_bom;
@@ -239,8 +278,8 @@ impl Document {
         }
         bytes.extend_from_slice(self.text.as_bytes());
         atomic_write(path, &bytes)?;
-        let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
-        self.disk = Some(DiskState::of(&bytes, modified));
+        let meta = fs::metadata(path).ok();
+        self.disk = Some(DiskState::of(&bytes, meta.as_ref()));
         self.dirty = false;
         Ok(())
     }
@@ -274,8 +313,8 @@ fn canonical_for_write(path: &Path) -> PathBuf {
 /// the exact bytes, and whether a BOM was present.
 fn read_disk(path: &Path) -> Result<(String, DiskState, bool)> {
     let bytes = fs::read(path).map_err(|e| CoreError::io(path, e))?;
-    let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
-    let disk = DiskState::of(&bytes, modified);
+    let meta = fs::metadata(path).ok();
+    let disk = DiskState::of(&bytes, meta.as_ref());
     let mut text = String::from_utf8(bytes).map_err(|_| CoreError::NotUtf8 {
         path: path.to_path_buf(),
     })?;
@@ -284,6 +323,34 @@ fn read_disk(path: &Path) -> Result<(String, DiskState, bool)> {
         text.drain(..'\u{feff}'.len_utf8());
     }
     Ok((text, disk, had_bom))
+}
+
+/// `<stem> (conflict <stamp>).<ext>` next to `path` (`.md` when `path` has
+/// no extension). If that name is taken, ` 2`, ` 3`, … is appended to the
+/// stamp so an earlier copy is never overwritten.
+pub fn conflict_copy_path(path: &Path, stamp: &str) -> PathBuf {
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path
+        .file_stem()
+        .map_or_else(|| "Untitled".into(), |s| s.to_string_lossy());
+    let ext = path
+        .extension()
+        .map_or_else(|| "md".into(), |e| e.to_string_lossy());
+    (1u32..)
+        .map(|n| {
+            let suffix = if n == 1 {
+                String::new()
+            } else {
+                format!(" {n}")
+            };
+            dir.join(format!("{stem} (conflict {stamp}{suffix}).{ext}"))
+        })
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .unwrap_or_else(|| dir.join(format!("{stem} (conflict {stamp}).{ext}")))
+}
+
+fn file_id(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
@@ -418,6 +485,91 @@ mod tests {
     fn content_hash_is_stable() {
         assert_eq!(content_hash(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(content_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn utf16_len_is_tracked_incrementally() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.md");
+        fs::write(&p, "\u{feff}aé😀\n").unwrap();
+        let mut doc = Document::open(&p).unwrap();
+        assert_eq!(doc.utf16_len(), text::utf16_len(doc.text()));
+        let edits: [(usize, usize, &str); 4] =
+            [(0, 0, "😀😀"), (2, 4, ""), (2, 4, "xyz"), (5, 7, "é\n")];
+        for (start, end, with) in edits {
+            doc.replace_range(Utf16Range::new(start, end), with)
+                .unwrap();
+            assert_eq!(doc.utf16_len(), text::utf16_len(doc.text()), "{doc:?}");
+        }
+        assert!(doc.replace_range(Utf16Range::new(0, 99), "x").is_err());
+        assert_eq!(doc.utf16_len(), text::utf16_len(doc.text()));
+        doc.set_text("ab😀".into());
+        assert_eq!(doc.utf16_len(), 4);
+        fs::write(&p, "x").unwrap();
+        doc.reload().unwrap();
+        assert_eq!(doc.utf16_len(), 1);
+    }
+
+    #[test]
+    fn locate_moved_finds_renamed_file_by_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let p = root.join("a.md");
+        fs::write(&p, "one").unwrap();
+        let other = root.join("other.md");
+        fs::write(&other, "one").unwrap();
+        let mut doc = Document::open(&p).unwrap();
+        // Save once so the identity is that of the atomically written file.
+        doc.set_text("two".into());
+        doc.save().unwrap();
+
+        let moved = root.join("renamed.txt");
+        fs::rename(&p, &moved).unwrap();
+        assert_eq!(
+            doc.check_external_change().unwrap(),
+            ExternalChange::Deleted
+        );
+        let candidates = [other.clone(), root.join("missing.md"), moved.clone()];
+        assert_eq!(doc.locate_moved(&candidates), Some(moved.clone()));
+        assert_eq!(doc.locate_moved(&[other]), None);
+
+        doc.relocate(&moved);
+        assert_eq!(doc.path(), Some(moved.as_path()));
+        assert_eq!(
+            doc.check_external_change().unwrap(),
+            ExternalChange::Unchanged
+        );
+        assert_eq!(Document::new_untitled().locate_moved(&[moved]), None);
+    }
+
+    #[test]
+    fn conflict_copies_never_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("notes.md");
+        fs::write(&p, "mine").unwrap();
+        let doc = Document::open(&p).unwrap();
+        let first = doc.save_conflict_copy("theirs", "2026-11-19 1432").unwrap();
+        assert_eq!(
+            first.file_name().unwrap(),
+            "notes (conflict 2026-11-19 1432).md"
+        );
+        let second = doc.save_conflict_copy("again", "2026-11-19 1432").unwrap();
+        assert_eq!(
+            second.file_name().unwrap(),
+            "notes (conflict 2026-11-19 1432 2).md"
+        );
+        assert_eq!(fs::read_to_string(&first).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "again");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "mine");
+
+        let bare = conflict_copy_path(Path::new("/x/README"), "s");
+        assert_eq!(bare, Path::new("/x/README (conflict s).md"));
+        let txt = conflict_copy_path(Path::new("/x/a.txt"), "s");
+        assert_eq!(txt, Path::new("/x/a (conflict s).txt"));
+        assert!(matches!(
+            Document::new_untitled().save_conflict_copy("x", "s"),
+            Err(CoreError::Untitled)
+        ));
     }
 
     #[test]

@@ -3,11 +3,13 @@
 //! The worker owns the [`SearchIndex`] and [`LinkGraph`]; nothing else touches
 //! them. The app sends [`IndexRequest`]s; queries carry a reply callback that
 //! runs **on the worker thread** — the app's callback must hop to the main
-//! queue (`dispatch2`) before touching AppKit.
+//! queue (`dispatch2`) before touching AppKit. A reply callback that panics
+//! is contained (`catch_unwind`): the worker and its index keep running.
 //!
 //! Lifecycle: create with [`IndexWorker::spawn`]; dropping the handle closes
 //! the channel and the thread exits after draining pending requests.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
@@ -87,10 +89,10 @@ impl IndexWorker {
                             limit,
                             reply,
                         } => {
-                            reply(index.search(&query, limit));
+                            run_reply(reply, index.search(&query, limit));
                         }
                         IndexRequest::Backlinks { path, reply } => {
-                            reply(links.backlinks(&path));
+                            run_reply(reply, links.backlinks(&path));
                         }
                     }
                 }
@@ -104,6 +106,16 @@ impl IndexWorker {
     /// Queues a request. Returns `false` if the worker has died (e.g. panicked).
     pub fn send(&self, req: IndexRequest) -> bool {
         self.tx.as_ref().is_some_and(|tx| tx.send(req).is_ok())
+    }
+}
+
+/// Runs an app-supplied reply callback without letting a panic in it kill
+/// the worker thread (which would silently stop all indexing).
+fn run_reply<T>(reply: Reply<T>, value: T) {
+    // AssertUnwindSafe: the callback owns everything it captured and the
+    // worker's own state is not touched by it.
+    if panic::catch_unwind(AssertUnwindSafe(move || reply(value))).is_err() {
+        eprintln!("pursion-index: a reply callback panicked; continuing");
     }
 }
 
@@ -185,6 +197,24 @@ mod tests {
             to: "/nope2.md".into(),
         }));
         assert_eq!(search(&w, "world").len(), 1);
+    }
+
+    #[test]
+    fn panicking_reply_does_not_kill_the_worker() {
+        let w = IndexWorker::spawn().unwrap();
+        upsert(&w, "/v/a.md", "hello [[b]]");
+        assert!(w.send(IndexRequest::Search {
+            query: "hello".into(),
+            limit: 5,
+            reply: Box::new(|_| panic!("callback bug")),
+        }));
+        assert!(w.send(IndexRequest::Backlinks {
+            path: "/v/b.md".into(),
+            reply: Box::new(|_| panic!("callback bug")),
+        }));
+        // The worker is still alive and answers.
+        assert_eq!(search(&w, "hello").len(), 1);
+        assert_eq!(backlinks(&w, "/v/b.md").len(), 1);
     }
 
     #[test]

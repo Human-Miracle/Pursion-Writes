@@ -35,10 +35,19 @@ Editing loop (main thread; `crates/pursion-writes/src/delegate.rs`):
    one `beginEditing/endEditing` batch, outside the delegate.
 4. `Autosaver::note_edit(now)`; a repeating `NSTimer` (250 ms) checks
    `should_save` and calls `Document::save()` (atomic write). Also saved on
-   ⌘S, window close, app deactivation and quit. `CoreError::Conflict` (disk
-   changed since we last read/wrote) shows an alert: "Keep Mine"
-   (`save_overwriting`) or "Reload from Disk" (`reload`). Untitled documents
-   are not autosaved; ⌘S / quit offer a save panel.
+   ⌘S, window close (`windowShouldClose:`, so Cancel keeps the window),
+   app deactivation (quietly: never an alert) and quit. `CoreError::Conflict`
+   (disk changed since we last read/wrote) shows an alert: "Keep Mine"
+   (`save_overwriting`), "Reload from Disk" (`reload`) or "Cancel" (the
+   Return-key default, since the alert can appear mid-typing). Before either
+   destructive choice the losing text is written next to the file as
+   `<name> (conflict YYYY-MM-DD HHMM).<ext>` (`Document::save_conflict_copy`).
+   A cancelled conflict is latched (`Session::conflict`): autosave and the
+   watcher do not ask again; ⌘S, close and quit do. Untitled documents are
+   not autosaved; ⌘S, File > Open…, window close and quit ask
+   (Save… / Don't Save / Cancel) before user edits could be lost.
+   Every edit also compares `Document::utf16_len()` (O(1), maintained
+   incrementally) with `NSTextStorage.length` and resyncs on a mismatch.
 5. Focus mode: on selection change, `focus_range(text, caret, unit)` gives
    the undimmed range; everything else gets the dimmed foreground colour
    (applied as temporary layout attributes / rendering attributes so it never
@@ -77,11 +86,16 @@ Rules:
 - Never share a `Document` across threads; send `String` snapshots.
 - Background results carry the `Document::generation()` they used; the main
   thread drops them if the document has moved on.
-- External change: the open file's folder is watched (`VaultWatcher`);
-  events for the file are coalesced and hopped to the main queue ->
+- External change: the open file's folder is watched non-recursively
+  (`VaultWatcher::start_file`, which matches the file's own path whatever
+  its extension and reports `Rescan` only on event overflow); events for the
+  file are coalesced and hopped to the main queue ->
   `Document::check_external_change()`. `Unchanged` (incl. our own saves) is
   ignored; `Modified` reloads silently when clean, otherwise asks; `Deleted`
-  marks the window's document as missing and keeps the text.
+  first looks for the file among siblings that appeared meanwhile, by
+  device + inode (`Document::locate_moved`: a Finder rename), and follows it
+  (`relocate` + re-watch); otherwise it marks the text unsaved
+  (`Session::missing`, edited dot) so close/quit recreate the file.
 - Vault events also feed `IndexRequest::{Upsert, Remove, Rename}` (the app
   reads the file once and sends the text).
 

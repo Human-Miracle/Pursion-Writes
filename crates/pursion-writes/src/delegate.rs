@@ -6,12 +6,17 @@
 //!   `Document`, is restyled incrementally and noted for autosave;
 //! * a 250 ms timer saves when the `Autosaver` says so;
 //! * the folder watcher reports external changes, which reload silently
-//!   when the document is clean and ask (reload / keep mine) otherwise.
+//!   when the document is clean and ask (reload / keep mine) otherwise;
+//!   whichever version loses a conflict is kept as a conflict copy;
+//! * closing the window, quitting and File > Open… ask before unsaved
+//!   text could be lost.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::time::Instant;
+
+use dispatch2::DispatchQueue;
 
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
@@ -29,11 +34,11 @@ use objc2_app_kit::{
     NSViewFrameDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSAttributedString, NSAttributedStringKey, NSDictionary, NSInteger, NSNotification,
-    NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
-    NSTimer, NSURL,
+    NSAttributedString, NSAttributedStringKey, NSDate, NSDateFormatter, NSDictionary, NSInteger,
+    NSLocale, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRange,
+    NSRect, NSSize, NSString, NSTimer, NSURL,
 };
-use pursion_core::{CoreError, Document, ExternalChange, Utf16Range};
+use pursion_core::{conflict_copy_path, CoreError, Document, ExternalChange, Utf16Range};
 
 use crate::editor::Editor;
 use crate::session::Session;
@@ -79,6 +84,11 @@ pub struct Ivars {
     /// True while a modal alert or panel is up; external-change checks
     /// and autosave wait (they run again on the next event / tick).
     modal: Cell<bool>,
+    /// An external-change check arrived during a modal; run it afterwards.
+    check_deferred: RefCell<Option<Vec<PathBuf>>>,
+    /// The window close was confirmed (and saved): quitting needs no
+    /// second prompt.
+    closing: Cell<bool>,
 }
 
 /// What a save attempt needs next.
@@ -86,6 +96,25 @@ enum SaveOutcome {
     Saved,
     Untitled,
     Failed(CoreError),
+}
+
+/// How a save (or flush) ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveResult {
+    Saved,
+    /// The text is still unsaved (I/O error, or a conflict not asked about).
+    Failed,
+    /// The user cancelled a save panel or conflict alert.
+    Cancelled,
+}
+
+/// Whether a save may show the conflict alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prompt {
+    /// Never show UI (app deactivation): a conflict just stays unsaved.
+    Quiet,
+    /// Show the conflict alert (⌘S, close, quit, autosave once).
+    Ask,
 }
 
 define_class!(
@@ -120,7 +149,9 @@ define_class!(
         // returns an `NSApplicationTerminateReply` (NSUInteger enum).
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
-            if self.prepare_to_close() {
+            // After a confirmed window close the app quits because it was
+            // the last window; that close already asked and saved.
+            if self.ivars().closing.get() || self.prepare_to_close("Quit Anyway") {
                 NSApplicationTerminateReply::TerminateNow
             } else {
                 NSApplicationTerminateReply::TerminateCancel
@@ -130,7 +161,22 @@ define_class!(
         // SAFETY: signature matches `-applicationWillResignActive:`.
         #[unsafe(method(applicationWillResignActive:))]
         fn will_resign_active(&self, _notification: &NSNotification) {
-            self.flush();
+            // Never pop an alert while the user is switching away.
+            self.flush(Prompt::Quiet);
+        }
+
+        // SAFETY: signature matches `-applicationShouldHandleReopen:
+        // hasVisibleWindows:` (NSApplication*, BOOL) -> BOOL.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _sender: &NSApplication, has_visible: bool) -> bool {
+            // Dock click with no visible window (e.g. a cancelled quit
+            // after the window was ordered out): bring the editor back.
+            if !has_visible {
+                if let Some(window) = self.ivars().window.get() {
+                    window.makeKeyAndOrderFront(None);
+                }
+            }
+            true
         }
     }
 
@@ -138,10 +184,14 @@ define_class!(
     // handled via the clip view's frame notification (see below), which
     // also covers full screen and future sidebar toggles.
     unsafe impl NSWindowDelegate for AppDelegate {
-        // SAFETY: signature matches `-windowWillClose:`.
-        #[unsafe(method(windowWillClose:))]
-        fn window_will_close(&self, _notification: &NSNotification) {
-            self.flush();
+        // SAFETY: signature matches `-windowShouldClose:` (NSWindow*) -> BOOL.
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            // Ask and save *before* the window goes away, so Cancel (or a
+            // failed save) leaves the text reachable.
+            let ok = self.prepare_to_close("Close Anyway");
+            self.ivars().closing.set(ok);
+            ok
         }
     }
 
@@ -190,7 +240,7 @@ define_class!(
         // SAFETY: action-method signature, as above (File > Save).
         #[unsafe(method(saveFile:))]
         fn save_file_action(&self, _sender: Option<&AnyObject>) {
-            self.save(false);
+            self.save(Prompt::Ask);
         }
     }
 );
@@ -205,6 +255,8 @@ impl AppDelegate {
             session: RefCell::new(None),
             applying: Cell::new(false),
             modal: Cell::new(false),
+            check_deferred: RefCell::new(None),
+            closing: Cell::new(false),
         });
         // SAFETY: `-[NSObject init]` takes no arguments and returns `self`.
         unsafe { msg_send![super(this), init] }
@@ -218,10 +270,40 @@ impl AppDelegate {
         self.ivars().styler.get()
     }
 
+    pub fn window(&self) -> Option<&NSWindow> {
+        self.ivars().window.get().map(|w| &**w)
+    }
+
     /// The document text (a copy), for self-checks.
     pub fn document_text(&self) -> Option<String> {
         let session = self.ivars().session.borrow();
         session.as_ref().map(|s| s.doc.text().to_owned())
+    }
+
+    /// The document's path, for self-checks.
+    pub fn document_path(&self) -> Option<PathBuf> {
+        let session = self.ivars().session.borrow();
+        session
+            .as_ref()
+            .and_then(|s| s.doc.path().map(PathBuf::from))
+    }
+
+    /// `(dirty, edited, conflict latched)`, for self-checks.
+    pub fn document_state(&self) -> Option<(bool, bool, bool)> {
+        let session = self.ivars().session.borrow();
+        session
+            .as_ref()
+            .map(|s| (s.unsaved(), s.edited, s.conflict))
+    }
+
+    /// Self-test only: changes the `Document` behind the view's back, so
+    /// the next edit must detect the mismatch and resync.
+    pub fn desync_document_for_selftest(&self) {
+        if let Some(session) = self.ivars().session.borrow_mut().as_mut() {
+            let mut text = session.doc.text().to_owned();
+            text.push_str("desync");
+            session.doc.set_text(text);
+        }
     }
 
     fn open_main_window(&self) {
@@ -327,9 +409,10 @@ impl AppDelegate {
                 session.highlighter.highlight_all(session.doc.text())
             }
         };
-        // Debug builds double-check the mirror (O(n), so not in release).
-        // Never panic here: unwinding out of an ObjC callback aborts.
-        let restyle = if cfg!(debug_assertions) && session.doc.utf16_len() != string.length() {
+        // Always double-check the mirror (both lengths are O(1)) so a desync
+        // is repaired instead of autosaved over the file. Never panic here:
+        // unwinding out of an ObjC callback aborts.
+        let restyle = if session.doc.utf16_len() != string.length() {
             eprintln!("{APP_NAME}: document length differs from the view; resyncing");
             session.doc.set_text(string.to_string());
             session.highlighter.highlight_all(session.doc.text())
@@ -340,6 +423,9 @@ impl AppDelegate {
         // Attribute-only changes; AppKit allows them in didProcessEditing.
         ivars.applying.set(true);
         styler.apply(storage, session.doc.text(), &restyle, editor.layout());
+        // The restyle reset the line to body attributes, wiping the input
+        // method's marked-text underline; put it back over the composition.
+        editor.text_view.reapply_marked_attributes(storage);
         ivars.applying.set(false);
 
         session.autosaver.note_edit(Instant::now());
@@ -351,7 +437,7 @@ impl AppDelegate {
     }
 
     /// Makes `doc` the open document.
-    fn load(&self, doc: Document) {
+    pub fn load(&self, doc: Document) {
         *self.ivars().session.borrow_mut() = Some(Session::new(doc));
         self.show_document_text();
     }
@@ -370,14 +456,25 @@ impl AppDelegate {
         let Session {
             doc, highlighter, ..
         } = session;
+        let started = Instant::now();
+        let mut highlighted = started;
         ivars.applying.set(true);
         editor.replace_all(doc.text(), styler.body_attributes(), |storage| {
             let restyle = highlighter.highlight_all(doc.text());
+            highlighted = Instant::now();
             styler.apply(storage, doc.text(), &restyle, editor.layout());
         });
         ivars.applying.set(false);
+        eprintln!(
+            "{APP_NAME}: loaded {} UTF-16 units in {:.1} ms (highlight {:.1} ms)",
+            doc.utf16_len(),
+            started.elapsed().as_secs_f64() * 1e3,
+            highlighted.duration_since(started).as_secs_f64() * 1e3,
+        );
         session.autosaver.note_saved();
         session.edited = false;
+        session.conflict = false;
+        session.missing = None;
         drop(guard);
         self.update_window();
     }
@@ -403,50 +500,50 @@ impl AppDelegate {
     // ----- Saving ----------------------------------------------------------
 
     /// Called by the autosave timer.
-    fn autosave_tick(&self) {
+    pub fn autosave_tick(&self) {
         if self.ivars().modal.get() {
             return;
         }
+        // A conflict the user put off ("Cancel") is not asked about again
+        // while typing: ⌘S, close and quit ask.
         let due = {
             let session = self.ivars().session.borrow();
-            session
-                .as_ref()
-                .is_some_and(|s| s.doc.path().is_some() && s.autosaver.should_save(Instant::now()))
+            session.as_ref().is_some_and(|s| {
+                s.doc.path().is_some() && !s.conflict && s.autosaver.should_save(Instant::now())
+            })
         };
         if due {
-            self.save(false);
+            self.save(Prompt::Ask);
         }
     }
 
-    /// Saves if a titled document has unsaved changes. Returns false only
-    /// when a save was attempted and the text is still unsaved.
-    fn flush(&self) -> bool {
+    /// Saves if a titled document has unsaved changes.
+    pub fn flush(&self, prompt: Prompt) -> SaveResult {
         let pending = {
             let session = self.ivars().session.borrow();
             session.as_ref().is_some_and(|s| {
-                s.doc.path().is_some() && (s.autosaver.has_pending() || s.doc.is_dirty())
+                s.doc.path().is_some() && (s.autosaver.has_pending() || s.unsaved())
             })
         };
-        !pending || self.save(false)
+        if pending {
+            self.save(prompt)
+        } else {
+            SaveResult::Saved
+        }
     }
 
-    /// Saves the document (asking for a path when untitled). `force`
-    /// skips the conflict check ("keep mine"). Returns true when saved.
-    fn save(&self, force: bool) -> bool {
+    /// Saves the document (asking for a path when untitled). A conflict
+    /// shows the conflict alert unless `prompt` is `Quiet`.
+    pub fn save(&self, prompt: Prompt) -> SaveResult {
         let outcome = {
             let mut session = self.ivars().session.borrow_mut();
             let Some(session) = session.as_mut() else {
-                return true;
+                return SaveResult::Saved;
             };
             if session.doc.path().is_none() {
                 SaveOutcome::Untitled
             } else {
-                let result = if force {
-                    session.doc.save_overwriting()
-                } else {
-                    session.doc.save()
-                };
-                match result {
+                match session.doc.save() {
                     Ok(()) => SaveOutcome::Saved,
                     Err(err) => SaveOutcome::Failed(err),
                 }
@@ -455,12 +552,22 @@ impl AppDelegate {
         match outcome {
             SaveOutcome::Saved => {
                 self.mark_saved();
-                true
+                SaveResult::Saved
             }
-            SaveOutcome::Untitled => self.save_as(),
-            SaveOutcome::Failed(CoreError::Conflict { .. }) => {
+            SaveOutcome::Untitled => {
+                if self.save_as() {
+                    SaveResult::Saved
+                } else {
+                    SaveResult::Cancelled
+                }
+            }
+            SaveOutcome::Failed(CoreError::Conflict { .. }) if prompt == Prompt::Quiet => {
+                eprintln!("{APP_NAME}: save found the file changed on disk; will ask later");
+                SaveResult::Failed
+            }
+            SaveOutcome::Failed(CoreError::Conflict { disk_text }) => {
                 eprintln!("{APP_NAME}: save found the file changed on disk; asking");
-                self.resolve_conflict()
+                self.resolve_conflict(disk_text)
             }
             SaveOutcome::Failed(err) => {
                 eprintln!("{APP_NAME}: save failed: {err}");
@@ -469,7 +576,7 @@ impl AppDelegate {
                     session.autosaver.note_saved();
                     session.autosaver.note_edit(Instant::now());
                 }
-                false
+                SaveResult::Failed
             }
         }
     }
@@ -478,6 +585,8 @@ impl AppDelegate {
         if let Some(session) = self.ivars().session.borrow_mut().as_mut() {
             session.autosaver.note_saved();
             session.edited = false;
+            session.conflict = false;
+            session.missing = None;
             if let Some(path) = session.doc.path() {
                 eprintln!("{APP_NAME}: saved {}", path.display());
             }
@@ -518,54 +627,88 @@ impl AppDelegate {
                     "The document could not be saved.",
                     &err.to_string(),
                     &["OK"],
+                    0,
                 );
                 false
             }
         }
     }
 
-    /// Before quitting: save, and ask about anything that cannot be saved.
-    fn prepare_to_close(&self) -> bool {
+    /// An untitled document with user edits is about to be replaced or
+    /// closed: Save… / Don't Save / Cancel. Returns true to go ahead.
+    pub fn confirm_untitled_edits(&self) -> bool {
         let untitled_edits = {
             let session = self.ivars().session.borrow();
             session
                 .as_ref()
                 .is_some_and(|s| s.doc.path().is_none() && s.edited)
         };
-        if untitled_edits {
-            return match self.alert(
-                "Do you want to save the changes to this document?",
-                "Your changes will be lost if you don't save them.",
-                &["Save…", "Don't Save", "Cancel"],
-            ) {
-                0 => self.save_as(),
-                1 => true,
-                _ => false,
-            };
-        }
-        if self.flush() {
+        if !untitled_edits {
             return true;
         }
-        self.alert(
-            "The document could not be saved.",
-            "If you quit now, your latest changes will be lost.",
-            &["Cancel", "Quit Anyway"],
-        ) == 1
+        match self.alert(
+            "Do you want to save the changes to this document?",
+            "Your changes will be lost if you don't save them.",
+            &["Save…", "Don't Save", "Cancel"],
+            0,
+        ) {
+            0 => self.save_as(),
+            1 => {
+                // Discarded on purpose: don't ask again (e.g. at quit).
+                if let Some(session) = self.ivars().session.borrow_mut().as_mut() {
+                    session.edited = false;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Before closing the window or quitting: save, and ask about anything
+    /// that cannot be saved. `anyway` labels the button that discards
+    /// ("Close Anyway", "Quit Anyway"). Returns true to go ahead.
+    pub fn prepare_to_close(&self, anyway: &str) -> bool {
+        if !self.confirm_untitled_edits() {
+            return false;
+        }
+        match self.flush(Prompt::Ask) {
+            SaveResult::Saved => true,
+            SaveResult::Cancelled => false,
+            SaveResult::Failed => {
+                let verb = anyway.split(' ').next().unwrap_or("close").to_lowercase();
+                self.alert(
+                    "The document could not be saved.",
+                    &format!("If you {verb} now, your latest changes will be lost."),
+                    &["Cancel", anyway],
+                    0,
+                ) == 1
+            }
+        }
     }
 
     // ----- External changes ------------------------------------------------
 
     /// The watcher saw the document's file change (main thread).
-    pub fn check_external_change(&self) {
+    /// `candidates` are files that appeared next to it while it was missing
+    /// (where it may have been renamed to).
+    pub fn check_external_change(&self, candidates: Vec<PathBuf>) {
         if self.ivars().modal.get() {
+            // Run it when the modal ends; keep the candidates.
+            let mut deferred = self.ivars().check_deferred.borrow_mut();
+            deferred.get_or_insert_with(Vec::new).extend(candidates);
             return;
         }
-        let (change, dirty) = {
-            let session = self.ivars().session.borrow();
-            let Some(session) = session.as_ref() else {
+        let (change, dirty, latched) = {
+            let mut session = self.ivars().session.borrow_mut();
+            let Some(session) = session.as_mut() else {
                 return;
             };
-            (session.doc.check_external_change(), session.doc.is_dirty())
+            let change = session.doc.check_external_change();
+            if !matches!(change, Ok(ExternalChange::Deleted)) {
+                // The file is back (or was never gone).
+                session.found_again();
+            }
+            (change, session.doc.is_dirty(), session.conflict)
         };
         match change {
             Ok(ExternalChange::Unchanged) => {}
@@ -573,43 +716,140 @@ impl AppDelegate {
                 eprintln!("{APP_NAME}: file changed on disk; reloading");
                 self.reload_from_disk();
             }
-            Ok(ExternalChange::Modified { .. }) => {
+            Ok(ExternalChange::Modified { .. }) if latched => {
+                eprintln!("{APP_NAME}: file changed on disk again; conflict still open");
+            }
+            Ok(ExternalChange::Modified { disk_text }) => {
                 eprintln!("{APP_NAME}: file changed on disk while edited; asking");
-                self.resolve_conflict();
+                self.resolve_conflict(disk_text);
             }
-            Ok(ExternalChange::Deleted) => {
-                // Keep the text; the next save recreates the file.
-                eprintln!("{APP_NAME}: file was deleted or moved on disk");
-                if let Some(window) = self.ivars().window.get() {
-                    window.setDocumentEdited(true);
-                }
-            }
+            Ok(ExternalChange::Deleted) => self.file_missing(&candidates),
             Err(err) => eprintln!("{APP_NAME}: could not check the file on disk: {err}"),
         }
     }
 
-    /// The disk and the editor both changed: ask which one wins. Returns
-    /// true when the document ends up saved (either way).
-    fn resolve_conflict(&self) -> bool {
-        let title = {
-            let session = self.ivars().session.borrow();
-            session.as_ref().map(Session::title).unwrap_or_default()
+    /// The document's file is gone from its path: follow it if it was
+    /// renamed next to it, else keep the text as unsaved so closing or
+    /// quitting recreates the file (and the edited dot says so).
+    fn file_missing(&self, candidates: &[PathBuf]) {
+        let moved = {
+            let mut session = self.ivars().session.borrow_mut();
+            let Some(session) = session.as_mut() else {
+                return;
+            };
+            match session.doc.locate_moved(candidates) {
+                Some(to) => {
+                    eprintln!("{APP_NAME}: file was renamed to {}", to.display());
+                    session.doc.relocate(to);
+                    session.rewatch();
+                    session.found_again();
+                    true
+                }
+                None => {
+                    if session.missing.is_none() {
+                        eprintln!("{APP_NAME}: file was deleted or moved away; keeping the text");
+                        session.missing = Some(session.edited);
+                        session.edited = true;
+                    }
+                    false
+                }
+            }
         };
-        eprintln!("{APP_NAME}: showing conflict alert");
-        let choice = self.alert(
-            &format!("“{title}” was changed by another app."),
-            "You have edits that are not saved yet. Keep your version and \
-             overwrite the file on disk, or reload the file and discard your edits.",
-            &["Keep Mine", "Reload from Disk"],
-        );
-        if choice == 1 {
-            self.reload_from_disk()
-        } else {
-            self.save(true)
+        self.update_window();
+        if moved {
+            // It may also have changed while it moved.
+            self.check_external_change(Vec::new());
         }
     }
 
-    fn reload_from_disk(&self) -> bool {
+    /// The disk and the editor both changed. Asks which version to keep;
+    /// the other one is first written next to the file as a conflict copy,
+    /// so nothing is lost either way. The alert is latched: until resolved,
+    /// autosave and the watcher do not show it again.
+    fn resolve_conflict(&self, disk_text: String) -> SaveResult {
+        let (title, copy_name) = {
+            let mut session = self.ivars().session.borrow_mut();
+            let Some(session) = session.as_mut() else {
+                return SaveResult::Failed;
+            };
+            session.conflict = true;
+            let copy_name = session.doc.path().map(|p| {
+                conflict_copy_path(p, &conflict_stamp())
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            (session.title(), copy_name.unwrap_or_default())
+        };
+        eprintln!("{APP_NAME}: showing conflict alert");
+        // Return picks Cancel: the alert can appear while the user is
+        // typing, and a stray Return must not choose for them.
+        let choice = self.alert(
+            &format!("“{title}” was changed by another app."),
+            &format!(
+                "You have edits that are not saved yet. Keep your version, or reload \
+                 the file from disk. The version you don't keep is saved next to it \
+                 as “{copy_name}”."
+            ),
+            &["Keep Mine", "Reload from Disk", "Cancel"],
+            2,
+        );
+        let keep_mine = match choice {
+            0 => true,
+            1 => false,
+            _ => return SaveResult::Cancelled,
+        };
+        let copied = {
+            let session = self.ivars().session.borrow();
+            let Some(session) = session.as_ref() else {
+                return SaveResult::Failed;
+            };
+            let loser = if keep_mine {
+                disk_text.as_str()
+            } else {
+                session.doc.text()
+            };
+            session.doc.save_conflict_copy(loser, &conflict_stamp())
+        };
+        match copied {
+            Ok(path) => eprintln!("{APP_NAME}: kept the other version as {}", path.display()),
+            Err(err) => {
+                self.alert(
+                    "The conflict copy could not be saved.",
+                    &format!("Nothing was changed. {err}"),
+                    &["OK"],
+                    0,
+                );
+                return SaveResult::Failed;
+            }
+        }
+        if !keep_mine {
+            return if self.reload_from_disk() {
+                SaveResult::Saved
+            } else {
+                SaveResult::Failed
+            };
+        }
+        let result = {
+            let mut session = self.ivars().session.borrow_mut();
+            let Some(session) = session.as_mut() else {
+                return SaveResult::Failed;
+            };
+            session.doc.save_overwriting()
+        };
+        match result {
+            Ok(()) => {
+                self.mark_saved();
+                SaveResult::Saved
+            }
+            Err(err) => {
+                eprintln!("{APP_NAME}: save failed: {err}");
+                SaveResult::Failed
+            }
+        }
+    }
+
+    pub fn reload_from_disk(&self) -> bool {
         let result = {
             let mut session = self.ivars().session.borrow_mut();
             let Some(session) = session.as_mut() else {
@@ -631,10 +871,25 @@ impl AppDelegate {
 
     // ----- Opening ---------------------------------------------------------
 
-    /// File > Open…: save the current document, then pick another.
-    fn open_file(&self) {
-        if !self.flush() {
+    /// File > Open…: make sure nothing unsaved is lost, then pick another.
+    pub fn open_file(&self) {
+        if !self.confirm_untitled_edits() {
             return;
+        }
+        match self.flush(Prompt::Ask) {
+            SaveResult::Saved => {}
+            SaveResult::Cancelled => return,
+            SaveResult::Failed => {
+                let choice = self.alert(
+                    "The document could not be saved.",
+                    "If you open another document now, your latest changes will be lost.",
+                    &["Cancel", "Open Anyway"],
+                    0,
+                );
+                if choice != 1 {
+                    return;
+                }
+            }
         }
         let panel = NSOpenPanel::openPanel(self.mtm());
         panel.setCanChooseDirectories(false);
@@ -655,6 +910,7 @@ impl AppDelegate {
                     &format!("“{}” could not be opened.", path.display()),
                     &err.to_string(),
                     &["OK"],
+                    0,
                 );
             }
         }
@@ -662,26 +918,64 @@ impl AppDelegate {
 
     // ----- Modal helpers ---------------------------------------------------
 
-    /// Runs `f` (a modal panel/alert) with background checks paused.
+    /// Runs `f` (a modal panel/alert) with background checks paused; a
+    /// check that arrived meanwhile runs right after.
     fn run_modal<T>(&self, f: impl FnOnce() -> T) -> T {
         let modal = &self.ivars().modal;
         let was = modal.replace(true);
         let result = f();
         modal.set(was);
+        if !was && self.ivars().check_deferred.borrow().is_some() {
+            // Later on the main queue, not re-entrantly from inside the
+            // caller (which may still hold state about the old disk text).
+            DispatchQueue::main().exec_async(|| {
+                with_app(|app| {
+                    let deferred = app.ivars().check_deferred.borrow_mut().take();
+                    if let Some(candidates) = deferred {
+                        app.check_external_change(candidates);
+                    }
+                });
+            });
+        }
         result
     }
 
-    /// A modal alert; returns the index of the clicked button.
-    fn alert(&self, message: &str, info: &str, buttons: &[&str]) -> usize {
+    /// A modal alert; returns the index of the clicked button. Return
+    /// activates `buttons[default]`.
+    fn alert(&self, message: &str, info: &str, buttons: &[&str], default: usize) -> usize {
         let alert = NSAlert::new(self.mtm());
         alert.setMessageText(&NSString::from_str(message));
         alert.setInformativeText(&NSString::from_str(info));
         for title in buttons {
             alert.addButtonWithTitle(&NSString::from_str(title));
         }
+        let views = alert.buttons();
+        if default != 0 && default < views.count() {
+            // AppKit gives the first button Return; move it.
+            views
+                .objectAtIndex(0)
+                .setKeyEquivalent(&NSString::from_str(""));
+            views
+                .objectAtIndex(default)
+                .setKeyEquivalent(&NSString::from_str("\r"));
+        }
+        if let Some(answer) = crate::selftest::scripted_alert(&alert) {
+            return answer;
+        }
         let response = self.run_modal(|| alert.runModal());
         usize::try_from(response - NSAlertFirstButtonReturn).unwrap_or(0)
     }
+}
+
+/// Local time as `YYYY-MM-DD HHMM`, for conflict copy names.
+fn conflict_stamp() -> String {
+    let formatter = NSDateFormatter::new();
+    // Fixed POSIX locale: ASCII digits and a Gregorian calendar.
+    formatter.setLocale(Some(&NSLocale::localeWithLocaleIdentifier(
+        &NSString::from_str("en_US_POSIX"),
+    )));
+    formatter.setDateFormat(Some(&NSString::from_str("yyyy-MM-dd HHmm")));
+    formatter.stringFromDate(&NSDate::now()).to_string()
 }
 
 /// A repeating main-run-loop timer driving [`AppDelegate::autosave_tick`].

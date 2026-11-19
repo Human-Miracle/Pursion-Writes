@@ -302,6 +302,61 @@ fn front_matter() {
     );
     // Only on the first line.
     assert_eq!(spans_of("\n---")[0].1, HorizontalRule);
+    // `...` closes too, and CRLF line ends work.
+    assert_eq!(spans_of("---\r\na\r\n...\r\nb").len(), 3);
+}
+
+#[test]
+fn unclosed_front_matter_does_not_grey_the_document() {
+    // No closing line: a leading `---` is a rule, the rest is Markdown.
+    assert_eq!(
+        spans_of("---\ntitle: x\n*e*"),
+        sp(&[
+            ("---", HorizontalRule),
+            ("*", Syntax),
+            ("e", Emphasis),
+            ("*", Syntax),
+        ])
+    );
+    // A closing line beyond the line limit does not count.
+    let far = format!("---\n{}---\n*e*", "k: v\n".repeat(300));
+    assert_eq!(spans_of(&far)[0].1, HorizontalRule);
+    assert!(spans_of(&far).iter().any(|(_, k)| *k == Emphasis));
+    // A closing line past the byte limit does not count either.
+    let long = format!("---\n{}\n---\n", "x".repeat(40 * 1024));
+    assert_eq!(spans_of(&long)[0].1, HorizontalRule);
+}
+
+#[test]
+fn typing_the_closing_line_turns_front_matter_on_and_off() {
+    let mut text = String::from("---\ntitle: *x*\n\n# Body\n");
+    let mut h = Highlighter::new();
+    h.highlight_all(&text);
+    // Type the closing `---` after the title line, one char at a time.
+    let at = utf16_len("---\ntitle: *x*\n");
+    for (i, ch) in ["-", "-", "-"].iter().enumerate() {
+        let e = replace(&mut text, at + i, at + i, ch);
+        let r = h.apply_edit(&text, e);
+        let mut full = Highlighter::new();
+        assert_eq!(
+            r.spans
+                .iter()
+                .filter(|s| s.range.start >= r.range.start)
+                .count(),
+            r.spans.len()
+        );
+        let expected = full.highlight_all(&text);
+        if i == 2 {
+            assert_eq!(r, expected, "closing line restyles everything");
+        }
+        assert_eq!(h.lines, full.lines);
+    }
+    assert_eq!(spans_of(&text)[1], ("title: *x*".into(), Syntax));
+    // Deleting it again turns front matter off.
+    let e = replace(&mut text, at, at + 1, "");
+    let r = h.apply_edit(&text, e);
+    assert_eq!(r, Highlighter::new().highlight_all(&text));
+    assert_eq!(h.lines, Highlighter::new().tap_all(&text).lines);
 }
 
 #[test]

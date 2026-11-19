@@ -43,12 +43,21 @@ pub(super) struct BlockState {
 }
 
 impl BlockState {
-    /// Incoming state of the first line.
-    pub const START: Self = Self {
-        mode: Mode::DocStart,
-        prev: Prev::Blank,
-        in_list: false,
-    };
+    /// Incoming state of the first line. Front matter may open there only
+    /// when the document has a closing `---`/`...` line within reach (see
+    /// [`front_matter_closes`]); otherwise a leading `---` is a rule.
+    pub fn start(front_matter: bool) -> Self {
+        let mode = if front_matter {
+            Mode::DocStart
+        } else {
+            Mode::Normal
+        };
+        Self {
+            mode,
+            prev: Prev::Blank,
+            in_list: false,
+        }
+    }
 
     fn normal(prev: Prev, in_list: bool) -> Self {
         Self {
@@ -57,6 +66,36 @@ impl BlockState {
             in_list,
         }
     }
+}
+
+/// Front matter is only recognised when it closes within this many lines…
+const FRONT_MATTER_MAX_LINES: usize = 200;
+/// …and this many bytes, so the check stays cheap on every edit.
+const FRONT_MATTER_MAX_BYTES: usize = 32 * 1024;
+
+/// True if `text` starts with a `---` line that a `---` or `...` line closes
+/// within the first [`FRONT_MATTER_MAX_LINES`] lines (and
+/// [`FRONT_MATTER_MAX_BYTES`] bytes). An unclosed `---` therefore never
+/// greys the rest of the document. Cost is bounded by the limits.
+pub(super) fn front_matter_closes(text: &str) -> bool {
+    let window = if text.len() > FRONT_MATTER_MAX_BYTES {
+        // Cut after the last complete line in reach (`\n` is ASCII, so the
+        // cut is on a char boundary); a truncated line must not match.
+        let head = &text.as_bytes()[..FRONT_MATTER_MAX_BYTES];
+        match head.iter().rposition(|&b| b == b'\n') {
+            Some(i) => &text[..i],
+            None => return false,
+        }
+    } else {
+        text
+    };
+    let mut lines = window.split('\n').map(str::trim_end);
+    if lines.next() != Some("---") {
+        return false;
+    }
+    lines
+        .take(FRONT_MATTER_MAX_LINES)
+        .any(|l| l == "---" || l == "...")
 }
 
 /// Styles one line. `line` excludes the line terminator (`\n`, and a `\r`

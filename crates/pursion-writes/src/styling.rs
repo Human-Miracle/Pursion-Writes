@@ -22,7 +22,7 @@ use objc2_app_kit::{
     NSStrikethroughStyleAttributeName, NSTextStorage, NSUnderlineStyle,
 };
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSNumber, NSRange, NSString};
-use pursion_core::text::{utf16_range_to_bytes, Utf16Range};
+use pursion_core::text::{utf16_to_byte, Utf16Cursor, Utf16Range};
 use pursion_style::{Restyle, SpanKind};
 
 use crate::layout::{heading_marker, TextLayout};
@@ -88,6 +88,9 @@ impl Styler {
         };
         // SAFETY: `body` maps attribute keys to correctly typed values.
         unsafe { storage.setAttributes_range(Some(&self.body), clamp(restyle.range)) };
+        // Spans are sorted by start, so one forward cursor finds every
+        // marker's text in a single pass over `text` (O(n) per restyle).
+        let mut markers = MarkerReader::new(text);
 
         for span in &restyle.spans {
             let range = clamp(span.range);
@@ -100,7 +103,7 @@ impl Styler {
                 }
                 SpanKind::HeadingMarker { level } => {
                     self.grey(storage, range);
-                    let marker = marker_text(text, span.range);
+                    let marker = markers.text(span.range);
                     let paragraph = string.paragraphRangeForRange(range);
                     if marker == heading_marker(level) {
                         set_paragraph(storage, layout.heading_paragraph_style(level), paragraph);
@@ -115,7 +118,7 @@ impl Styler {
                     // Only top-level markers hang; indented (nested) ones
                     // keep their indentation inside the column.
                     if paragraph.location == range.location {
-                        let style = self.hanging_style(marker_text(text, span.range), layout);
+                        let style = self.hanging_style(markers.text(span.range), layout);
                         set_paragraph(storage, &style, paragraph);
                     }
                 }
@@ -249,10 +252,82 @@ fn set_paragraph(storage: &NSTextStorage, style: &NSParagraphStyle, paragraph: N
     }
 }
 
-/// The source text of a marker span (empty if the range is stale).
-fn marker_text(text: &str, range: Utf16Range) -> &str {
-    utf16_range_to_bytes(text, range)
-        .ok()
-        .and_then(|bytes| text.get(bytes))
-        .unwrap_or("")
+/// Reads the source text of marker spans whose starts come in ascending
+/// order, walking `text` once in total instead of once per marker.
+struct MarkerReader<'a> {
+    text: &'a str,
+    cursor: Utf16Cursor<'a>,
+}
+
+impl<'a> MarkerReader<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            cursor: Utf16Cursor::new(text),
+        }
+    }
+
+    /// The text of `range` (empty if the range is stale or out of order).
+    fn text(&mut self, range: Utf16Range) -> &'a str {
+        let Ok(start) = self.cursor.to_byte(range.start) else {
+            return "";
+        };
+        let text = self.text;
+        // Markers are short, so this scan is bounded by the marker length.
+        utf16_to_byte(&text[start..], range.len())
+            .ok()
+            .and_then(|len| text.get(start..start + len))
+            .unwrap_or("")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::Instant;
+
+    use pursion_core::text::utf16_range_to_bytes;
+    use pursion_style::{Highlighter, SpanKind};
+
+    use super::MarkerReader;
+
+    #[test]
+    fn marker_reader_matches_direct_conversion_and_is_linear() {
+        // ~1 MB, list- and heading-heavy, with non-ASCII before markers.
+        let block = "# Héading 😀\n\n- item é\n- [ ] task\n12. numbered\n  ## indented\n\n";
+        let text = block.repeat(1024 * 1024 / block.len());
+        let restyle = Highlighter::default().highlight_all(&text);
+        let markers: Vec<_> = restyle
+            .spans
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    SpanKind::HeadingMarker { .. } | SpanKind::ListMarker
+                )
+            })
+            .collect();
+        let started = Instant::now();
+        let mut reader = MarkerReader::new(&text);
+        let read: Vec<&str> = markers.iter().map(|s| reader.text(s.range)).collect();
+        let elapsed = started.elapsed();
+        let count = read.len();
+        eprintln!("{count} markers read in {elapsed:?}");
+        assert!(count > 50_000, "{count} markers");
+        assert!(read.iter().all(|m| !m.is_empty()));
+        for (span, got) in markers.iter().zip(&read).step_by(997) {
+            let bytes = utf16_range_to_bytes(&text, span.range).unwrap();
+            assert_eq!(*got, &text[bytes]);
+        }
+        // Quadratic reading took seconds in release; linear is ~ms even in
+        // a debug build.
+        let limit = if cfg!(debug_assertions) { 500 } else { 50 };
+        assert!(elapsed.as_millis() < limit, "took {elapsed:?}");
+        // Stale or out-of-order ranges give "" instead of panicking.
+        assert_eq!(reader.text(pursion_core::Utf16Range::new(0, 2)), "");
+        assert_eq!(
+            MarkerReader::new("ab").text(pursion_core::Utf16Range::new(1, 9)),
+            ""
+        );
+    }
 }

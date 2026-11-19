@@ -15,7 +15,7 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackgroundColorAttributeName, NSBorderType, NSClipView, NSFont,
-    NSScrollView, NSScrollerStyle, NSTextStorage, NSTextView,
+    NSScrollView, NSScrollerStyle, NSTextInputClient, NSTextStorage, NSTextView,
 };
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSPoint, NSRange, NSRect, NSSize, NSString,
@@ -127,7 +127,8 @@ impl Editor {
         unsafe { self.text_view.textStorage() }
     }
 
-    /// Replaces the whole text with `text` in body attributes, lets
+    /// Discards any marked (input method) text, replaces the whole text
+    /// with `text` in body attributes, lets
     /// `restyle` add styling in the same editing batch, clears undo (the
     /// old actions refer to text that no longer exists) and clamps the
     /// selection to the new text.
@@ -137,6 +138,14 @@ impl Editor {
         attributes: &Attributes,
         restyle: impl FnOnce(&NSTextStorage),
     ) {
+        // An input method composition in progress belongs to the old text:
+        // drop it, or it would commit into the new one.
+        if self.text_view.hasMarkedText() {
+            if let Some(context) = self.text_view.inputContext() {
+                context.discardMarkedText();
+            }
+            self.text_view.unmarkText();
+        }
         let selection = self.text_view.selectedRange();
         match self.storage() {
             Some(storage) => {

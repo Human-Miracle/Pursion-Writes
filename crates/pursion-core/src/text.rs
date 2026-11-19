@@ -191,6 +191,35 @@ impl<'a> Utf16Cursor<'a> {
         self.byte = byte;
         Ok(self.utf16)
     }
+
+    /// Returns the byte offset of UTF-16 offset `utf16`. `utf16` must be
+    /// `>=` the cursor's current UTF-16 position (calls to this and
+    /// [`Utf16Cursor::to_utf16`] may be mixed) and must not split a
+    /// surrogate pair; otherwise an error is returned and the cursor does
+    /// not move.
+    pub fn to_byte(&mut self, utf16: usize) -> Result<usize> {
+        let invalid = || CoreError::InvalidRange {
+            start: utf16,
+            end: utf16,
+            len: utf16_len(self.text),
+        };
+        if utf16 < self.utf16 {
+            return Err(invalid());
+        }
+        let (mut byte, mut pos) = (self.byte, self.utf16);
+        let mut chars = self.text[self.byte..].chars();
+        while pos < utf16 {
+            let ch = chars.next().ok_or_else(invalid)?;
+            pos += ch.len_utf16();
+            byte += ch.len_utf8();
+        }
+        if pos != utf16 {
+            return Err(invalid()); // inside a surrogate pair
+        }
+        self.byte = byte;
+        self.utf16 = pos;
+        Ok(byte)
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +259,20 @@ mod tests {
         assert_eq!(c.to_utf16(3).unwrap(), 2);
         assert_eq!(c.to_utf16(8).unwrap(), 5);
         assert!(c.to_utf16(1).is_err());
+    }
+
+    #[test]
+    fn cursor_maps_utf16_to_bytes_forward() {
+        let mut c = Utf16Cursor::new(S);
+        assert_eq!(c.to_byte(0).unwrap(), 0);
+        assert_eq!(c.to_byte(2).unwrap(), 3);
+        assert!(c.to_byte(3).is_err(), "middle of surrogate pair");
+        // A failed call does not move the cursor.
+        assert_eq!(c.to_byte(4).unwrap(), 7);
+        assert_eq!(c.to_utf16(8).unwrap(), 5);
+        assert_eq!(c.to_byte(5).unwrap(), 8);
+        assert!(c.to_byte(6).is_err(), "past end");
+        assert!(c.to_byte(1).is_err(), "backwards");
     }
 
     #[test]

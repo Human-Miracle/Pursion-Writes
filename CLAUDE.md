@@ -89,8 +89,12 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
 - `PURSION_SELFTEST=1` drives real edits through the text view (insert,
   delete, undo, redo), checks the `Document` stays equal to the view and
   that the applied styling matches a fresh `highlight_all`, and prints
-  `selftest: ...` lines. Autosave then writes the edits, so run it on a
-  scratch copy of a file.
+  `selftest: ...` lines. With a file argument it then runs lifecycle
+  scenarios on that file (IME composition, conflicts and conflict copies,
+  delete, rename via the watcher, untitled prompts on Open/close) with
+  alerts answered from a script, and finally closes the window (the app
+  quits). Lines ending in `FAIL` are failures. It writes, renames and
+  deletes the file, so run it on a scratch copy in its own folder.
 - File > Open… is ⌘⇧O (⌘O is reserved for the quick switcher); File > Save
   is ⌘S.
 - Startup logs on stderr report the body font and `TextKit 2`. Never call

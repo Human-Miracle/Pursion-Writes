@@ -24,9 +24,9 @@
 //!   restyling the rest of a paragraph, and makes restyling a line-range
 //!   operation.
 //! * **Block state carries across lines.** Fenced code blocks, YAML front
-//!   matter (only if the first line is exactly `---`; it ends at the next
-//!   `---` or `...` line, and an unclosed one greys the rest of the
-//!   document), indented code (needs a preceding non-paragraph line) and list
+//!   matter (only if the first line is exactly `---` and a `---` or `...`
+//!   line closes it within the first 200 lines; an unclosed `---` is a
+//!   plain rule, so it never greys the rest of the document), indented code (needs a preceding non-paragraph line) and list
 //!   context are tracked in the state passed from line to line.
 //! * **Convergence.** After an edit, every line the edit touched is
 //!   re-split and re-styled starting from the stored incoming state of the
@@ -110,6 +110,9 @@ pub struct Highlighter {
     lines: Vec<LineInfo>,
     total_bytes: usize,
     total_units: usize,
+    /// Whether the text had closed front matter at the last pass; the first
+    /// line's incoming state depends on it.
+    front_matter: bool,
     scratch: Scratch,
 }
 
@@ -131,7 +134,8 @@ impl Highlighter {
     pub fn highlight_all(&mut self, text: &str) -> Restyle {
         self.lines.clear();
         let mut spans = Vec::new();
-        let mut state = BlockState::START;
+        self.front_matter = block::front_matter_closes(text);
+        let mut state = BlockState::start(self.front_matter);
         let mut units = 0;
         for piece in split_lines(text, true) {
             let (next, n) = style_line(piece, units, state, &mut self.scratch, &mut spans);
@@ -171,6 +175,11 @@ impl Highlighter {
         let old = edit.old;
         if self.lines.is_empty() || old.end < old.start || old.end > self.total_units {
             return None;
+        }
+        if block::front_matter_closes(text) != self.front_matter {
+            // Front matter appeared or went away (its closing line was
+            // typed or deleted): the first line's state changed. Rare.
+            return Some(self.highlight_all(text));
         }
 
         // Locate the first (i0) and last (i1) old lines the edit touches. An

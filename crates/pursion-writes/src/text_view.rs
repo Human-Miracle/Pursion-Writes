@@ -1,5 +1,6 @@
-//! `PursionTextView`: an `NSTextView` subclass whose only job (for now) is
-//! the iA-style caret: [`CARET_WIDTH`] points wide, in the caret colour.
+//! `PursionTextView`: an `NSTextView` subclass for the iA-style caret
+//! ([`CARET_WIDTH`] points wide, in the caret colour) and for keeping the
+//! input method's marked-text look through our restyling.
 //!
 //! Two drawing paths exist and both are handled:
 //!
@@ -15,10 +16,13 @@
 //! `NSTextInsertionIndicator` on macOS 13 just skips the first path.
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyClass;
+use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSColor, NSResponder, NSText, NSTextInsertionIndicator, NSTextView, NSView};
-use objc2_foundation::{NSObject, NSRect};
+use objc2_app_kit::{
+    NSColor, NSResponder, NSText, NSTextInputClient, NSTextInsertionIndicator, NSTextStorage,
+    NSTextView, NSView,
+};
+use objc2_foundation::{NSObject, NSRange, NSRect};
 
 /// Insertion point width in points (design token).
 pub const CARET_WIDTH: f64 = 2.0;
@@ -78,6 +82,28 @@ define_class!(
             self.style_insertion_indicators();
         }
 
+        // SAFETY: matches `-setMarkedText:(id)string selectedRange:(NSRange)
+        // replacementRange:(NSRange)` (NSTextInputClient).
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(&self, string: &AnyObject, selected: NSRange, replacement: NSRange) {
+            // SAFETY: forwards the same selector and argument types to super.
+            unsafe {
+                let _: () = msg_send![
+                    super(self),
+                    setMarkedText: string,
+                    selectedRange: selected,
+                    replacementRange: replacement
+                ];
+            }
+            // The storage delegate restyled the edited line while super was
+            // still inserting, before `markedRange` covered the new
+            // composition, so its underline was reset; restore it now.
+            // SAFETY: plain getter; the storage is owned by the text view.
+            if let Some(storage) = unsafe { self.textStorage() } {
+                self.reapply_marked_attributes(&storage);
+            }
+        }
+
         // SAFETY: matches `-[NSView layout]`.
         #[unsafe(method(layout))]
         fn layout(&self) {
@@ -97,6 +123,29 @@ impl PursionTextView {
         // takes a BOOL and returns an initialised instance of the receiver's
         // class; the subclass adds no ivars that would need initialising.
         unsafe { msg_send![Self::alloc(mtm), initUsingTextLayoutManager: true] }
+    }
+
+    /// Re-applies `markedTextAttributes` (the composition underline) over
+    /// the marked range, e.g. after a restyle reset that range to body
+    /// attributes. Attribute-only, so the storage delegate ignores it.
+    pub fn reapply_marked_attributes(&self, storage: &NSTextStorage) {
+        if !self.hasMarkedText() {
+            return;
+        }
+        let Some(attributes) = self.markedTextAttributes() else {
+            return;
+        };
+        let marked = self.markedRange();
+        let in_bounds = marked
+            .location
+            .checked_add(marked.length)
+            .is_some_and(|end| end <= storage.length());
+        if marked.length == 0 || !in_bounds {
+            return;
+        }
+        // SAFETY: AppKit's own marked-text attribute dictionary (attribute
+        // keys with correctly typed values); the range is inside the storage.
+        unsafe { storage.addAttributes_range(&attributes, marked) };
     }
 
     /// The macOS 14+ caret views currently attached below this text view.
