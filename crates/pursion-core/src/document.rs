@@ -10,21 +10,20 @@
 //! hold identical text. `Document` is the source of truth for saving,
 //! dirtiness and external-change detection.
 
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::error::{CoreError, Result};
-use crate::save::atomic_write;
+use crate::save::{atomic_write, resolve_target};
 use crate::text::{self, TextEdit, Utf16Range};
 
 /// What we last knew about the file on disk (after open, save or reload).
 ///
-/// `hash` is an in-process content hash (not stable across Rust versions; never
-/// persist it). It lets us ignore watcher events caused by our own saves.
+/// `hash` is a stable 64-bit FNV-1a hash of the exact file bytes (including any
+/// BOM). It lets us ignore watcher events caused by our own saves and detect
+/// external edits before overwriting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskState {
     pub modified: Option<SystemTime>,
@@ -62,6 +61,9 @@ pub struct Document {
     dirty: bool,
     generation: u64,
     disk: Option<DiskState>,
+    /// The file started with a UTF-8 BOM; it is stripped from `text` and
+    /// written back on save.
+    had_bom: bool,
 }
 
 impl Document {
@@ -73,19 +75,24 @@ impl Document {
             dirty: false,
             generation: 0,
             disk: None,
+            had_bom: false,
         }
     }
 
-    /// Opens `path`, which must be UTF-8. A leading BOM is stripped.
+    /// Opens `path`, which must be UTF-8. The path is canonicalized (symlinks
+    /// resolved) so watcher events match. A leading BOM is stripped from the
+    /// text and restored when saving.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let (text, disk) = read_disk(&path)?;
+        let path = fs::canonicalize(&path).map_err(|e| CoreError::io(&path, e))?;
+        let (text, disk, had_bom) = read_disk(&path)?;
         Ok(Self {
             path: Some(path),
             text,
             dirty: false,
             generation: 0,
             disk: Some(disk),
+            had_bom,
         })
     }
 
@@ -136,23 +143,42 @@ impl Document {
     }
 
     /// Writes the document to its path atomically and marks it clean.
+    ///
+    /// If the file changed on disk since we last read or wrote it, nothing is
+    /// written and [`CoreError::Conflict`] is returned. A file that no longer
+    /// exists is not a conflict (it is recreated). Use
+    /// [`Document::save_overwriting`] once the user chose "keep mine".
     pub fn save(&mut self) -> Result<()> {
+        let path = self.path.clone().ok_or(CoreError::Untitled)?;
+        self.check_conflict(&path)?;
+        self.write_to(&path)
+    }
+
+    /// Like [`Document::save`] but skips the conflict check.
+    pub fn save_overwriting(&mut self) -> Result<()> {
         let path = self.path.clone().ok_or(CoreError::Untitled)?;
         self.write_to(&path)
     }
 
-    /// Writes to `path`, which becomes the document's path.
+    /// Writes to `path`, which becomes the document's path. Saving to the
+    /// document's own path performs the conflict check of [`Document::save`];
+    /// any other path is written unconditionally (the caller's save panel has
+    /// already confirmed replacing it).
     pub fn save_as(&mut self, path: impl Into<PathBuf>) -> Result<()> {
-        let path = path.into();
+        let path = canonical_for_write(&path.into());
+        if self.path.as_deref() == Some(path.as_path()) {
+            self.check_conflict(&path)?;
+        }
         self.write_to(&path)?;
         self.path = Some(path);
         Ok(())
     }
 
     /// Updates the path after the file was renamed/moved on disk (by us or
-    /// detected via the watcher). Does not touch the disk.
+    /// detected via the watcher). Does not touch the disk other than
+    /// canonicalizing the path when the file exists.
     pub fn relocate(&mut self, path: impl Into<PathBuf>) {
-        self.path = Some(path.into());
+        self.path = Some(canonical_for_write(&path.into()));
     }
 
     /// Compares the disk with the last known state. Cheap when unchanged
@@ -162,7 +188,7 @@ impl Document {
             return Ok(ExternalChange::Unchanged);
         };
         match read_disk(path) {
-            Ok((text, disk)) => {
+            Ok((text, disk, _)) => {
                 if self.disk.as_ref().map(|d| d.hash) == Some(disk.hash) {
                     Ok(ExternalChange::Unchanged)
                 } else {
@@ -179,18 +205,42 @@ impl Document {
     /// Discards in-memory text and reloads from disk; marks the document clean.
     pub fn reload(&mut self) -> Result<()> {
         let path = self.path.clone().ok_or(CoreError::Untitled)?;
-        let (text, disk) = read_disk(&path)?;
+        let (text, disk, had_bom) = read_disk(&path)?;
         self.text = text;
         self.disk = Some(disk);
+        self.had_bom = had_bom;
         self.dirty = false;
         self.generation += 1;
         Ok(())
     }
 
+    /// Errors with `Conflict` if the disk no longer matches what we last saw.
+    fn check_conflict(&self, path: &Path) -> Result<()> {
+        let Some(known) = &self.disk else {
+            return Ok(());
+        };
+        match read_disk(path) {
+            Ok((disk_text, disk, _)) => {
+                if disk.hash == known.hash {
+                    Ok(())
+                } else {
+                    Err(CoreError::Conflict { disk_text })
+                }
+            }
+            Err(CoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn write_to(&mut self, path: &Path) -> Result<()> {
-        atomic_write(path, self.text.as_bytes())?;
+        let mut bytes = Vec::with_capacity(self.text.len() + 3);
+        if self.had_bom {
+            bytes.extend_from_slice("\u{feff}".as_bytes());
+        }
+        bytes.extend_from_slice(self.text.as_bytes());
+        atomic_write(path, &bytes)?;
         let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
-        self.disk = Some(DiskState::of(self.text.as_bytes(), modified));
+        self.disk = Some(DiskState::of(&bytes, modified));
         self.dirty = false;
         Ok(())
     }
@@ -207,23 +257,40 @@ impl Default for Document {
     }
 }
 
-fn read_disk(path: &Path) -> Result<(String, DiskState)> {
+/// Canonicalizes `path` if it exists, else its parent plus the file name.
+fn canonical_for_write(path: &Path) -> PathBuf {
+    if path.exists() {
+        return resolve_target(path);
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Reads and decodes `path`. Returns the text without BOM, the disk state of
+/// the exact bytes, and whether a BOM was present.
+fn read_disk(path: &Path) -> Result<(String, DiskState, bool)> {
     let bytes = fs::read(path).map_err(|e| CoreError::io(path, e))?;
     let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
     let disk = DiskState::of(&bytes, modified);
     let mut text = String::from_utf8(bytes).map_err(|_| CoreError::NotUtf8 {
         path: path.to_path_buf(),
     })?;
-    if text.starts_with('\u{feff}') {
+    let had_bom = text.starts_with('\u{feff}');
+    if had_bom {
         text.drain(..'\u{feff}'.len_utf8());
     }
-    Ok((text, disk))
+    Ok((text, disk, had_bom))
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    h.finish()
+    // FNV-1a, 64-bit: stable across Rust versions and platforms.
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 #[cfg(test)]
@@ -262,6 +329,92 @@ mod tests {
             doc.check_external_change().unwrap(),
             ExternalChange::Deleted
         );
+    }
+
+    #[test]
+    fn save_detects_external_edit_and_force_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.md");
+        fs::write(&p, "one").unwrap();
+        let mut doc = Document::open(&p).unwrap();
+        doc.set_text("mine".into());
+        fs::write(&p, "theirs").unwrap();
+
+        match doc.save() {
+            Err(CoreError::Conflict { disk_text }) => assert_eq!(disk_text, "theirs"),
+            other => panic!("expected conflict, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&p).unwrap(), "theirs");
+        assert!(doc.is_dirty());
+
+        doc.save_overwriting().unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "mine");
+        assert!(!doc.is_dirty());
+        doc.set_text("mine2".into());
+        doc.save().unwrap();
+    }
+
+    #[test]
+    fn save_after_delete_is_not_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.md");
+        fs::write(&p, "one").unwrap();
+        let mut doc = Document::open(&p).unwrap();
+        fs::remove_file(&p).unwrap();
+        doc.save().unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "one");
+    }
+
+    #[test]
+    fn save_as_same_path_checks_conflict_other_path_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.md");
+        fs::write(&p, "one").unwrap();
+        let mut doc = Document::open(&p).unwrap();
+        fs::write(&p, "theirs").unwrap();
+        assert!(matches!(doc.save_as(&p), Err(CoreError::Conflict { .. })));
+        let q = dir.path().join("b.md");
+        doc.save_as(&q).unwrap();
+        assert_eq!(doc.path().unwrap().file_name().unwrap(), "b.md");
+        assert_eq!(fs::read_to_string(&q).unwrap(), "one");
+    }
+
+    #[test]
+    fn open_canonicalizes_and_save_keeps_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(dir.path()).unwrap().join("real.md");
+        fs::write(&real, "one").unwrap();
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut doc = Document::open(&link).unwrap();
+        assert_eq!(doc.path().unwrap(), real.as_path());
+        doc.set_text("two".into());
+        doc.save().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "two");
+    }
+
+    #[test]
+    fn bom_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.md");
+        fs::write(&p, "\u{feff}hello").unwrap();
+        let mut doc = Document::open(&p).unwrap();
+        assert_eq!(doc.text(), "hello");
+        doc.set_text("hello world".into());
+        doc.save().unwrap();
+        assert_eq!(fs::read(&p).unwrap(), "\u{feff}hello world".as_bytes());
+        assert_eq!(
+            doc.check_external_change().unwrap(),
+            ExternalChange::Unchanged
+        );
+        doc.save().unwrap(); // no spurious conflict
+    }
+
+    #[test]
+    fn content_hash_is_stable() {
+        assert_eq!(content_hash(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(content_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
     }
 
     #[test]

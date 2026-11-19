@@ -41,6 +41,13 @@ pub enum CoreError {
     #[error("{0} already exists")]
     AlreadyExists(PathBuf),
 
+    /// The file on disk changed since we last read or wrote it, so saving
+    /// would overwrite someone else's edits. `disk_text` is the current disk
+    /// content; the app asks the user, then either reloads or calls
+    /// `Document::save_overwriting`.
+    #[error("file changed on disk since it was last read")]
+    Conflict { disk_text: String },
+
     /// The file watcher failed to start or errored.
     #[error("file watcher error: {0}")]
     Watch(#[from] notify::Error),

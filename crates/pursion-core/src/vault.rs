@@ -143,7 +143,7 @@ impl Vault {
             .and_then(|e| e.to_str())
             .unwrap_or(DEFAULT_EXTENSION);
         let to = from.with_file_name(format!("{new_title}.{ext}"));
-        if to.exists() {
+        if to.exists() && !same_file(from, &to) {
             return Err(CoreError::AlreadyExists(to));
         }
         fs::rename(from, &to).map_err(|e| CoreError::io(from, e))?;
@@ -162,6 +162,16 @@ impl Vault {
         }
         validate_title(title, &dir_abs)?;
         Ok(dir_abs.join(format!("{title}.{DEFAULT_EXTENSION}")))
+    }
+}
+
+/// True if both paths resolve to the same file (same device and inode). This
+/// is what makes case-only renames work on case-insensitive volumes.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
     }
 }
 
@@ -210,5 +220,25 @@ mod tests {
         assert!(v.create_note(Path::new(""), "a/b").is_err());
         let q = v.rename_note(&p, "Final").unwrap();
         assert_eq!(q.file_name().unwrap(), "Final.md");
+    }
+
+    #[test]
+    fn case_only_rename_and_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        let p = v.create_note(Path::new(""), "draft").unwrap();
+        let q = v.rename_note(&p, "Draft").unwrap();
+        assert_eq!(q.file_name().unwrap(), "Draft.md");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["Draft.md".to_string()]);
+
+        let other = v.create_note(Path::new(""), "Other").unwrap();
+        assert!(matches!(
+            v.rename_note(&other, "Draft"),
+            Err(CoreError::AlreadyExists(_))
+        ));
     }
 }

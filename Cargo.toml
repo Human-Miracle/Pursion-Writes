@@ -27,6 +27,7 @@ unicode-segmentation = "1.13.3"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 nucleo-matcher = "0.3.1"
 tempfile = "3.27.0"
+xattr = "1.7.0"
 
 # macOS / Objective-C bindings (app crate only)
 objc2 = "0.6.5"
