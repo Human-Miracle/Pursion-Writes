@@ -12,7 +12,7 @@
 //!   text could be lost.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::time::Instant;
 
@@ -334,7 +334,8 @@ impl AppDelegate {
             // The storage holds its delegate weakly; `self` outlives it.
             storage.setDelegate(Some(ProtocolObject::from_ref(self)));
         }
-        window.setContentView(Some(&editor.scroll_view));
+        // The library chrome wraps the editor with the (initially hidden) sidebar.
+        crate::library::install_chrome(mtm, &window, &editor.scroll_view, &theme);
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         self.observe_clip_view(&editor);
         window.center();
@@ -359,8 +360,10 @@ impl AppDelegate {
         let initial = self.ivars().initial.borrow_mut().take();
         self.load(initial.unwrap_or_else(Document::new_untitled));
         start_autosave_timer();
+        crate::library::restore_on_launch(self);
 
         crate::snapshot::schedule_from_env();
+        crate::library::schedule_from_env();
         crate::selftest::schedule_from_env();
     }
 
@@ -440,6 +443,7 @@ impl AppDelegate {
     pub fn load(&self, doc: Document) {
         *self.ivars().session.borrow_mut() = Some(Session::new(doc));
         self.show_document_text();
+        crate::library::on_document_loaded(self);
     }
 
     /// Replaces the view's text with the document's, fully restyled, and
@@ -592,6 +596,7 @@ impl AppDelegate {
             }
         }
         self.update_window();
+        crate::library::on_saved(self);
     }
 
     /// Save panel for an untitled document; it then becomes that file.
@@ -599,6 +604,15 @@ impl AppDelegate {
         let mtm = self.mtm();
         let panel = NSSavePanel::savePanel(mtm);
         panel.setNameFieldStringValue(&NSString::from_str("Untitled.md"));
+        // With a library open, a new note is saved into it by default.
+        if let Some((dir, name)) = crate::library::save_panel_defaults() {
+            panel.setNameFieldStringValue(&NSString::from_str(&name));
+            let url = NSURL::fileURLWithPath_isDirectory(
+                &NSString::from_str(&dir.to_string_lossy()),
+                true,
+            );
+            panel.setDirectoryURL(Some(&url));
+        }
         let Some(path) = self.run_modal(|| {
             (panel.runModal() == NSModalResponseOK)
                 .then(|| panel.URL().and_then(|url| url.path()))
@@ -871,25 +885,63 @@ impl AppDelegate {
 
     // ----- Opening ---------------------------------------------------------
 
-    /// File > Open…: make sure nothing unsaved is lost, then pick another.
-    pub fn open_file(&self) {
+    /// Makes sure nothing unsaved is lost before the open document is
+    /// replaced by another (Open…, a library note, New): asks about
+    /// untitled edits, saves, and offers "Open Anyway" if saving fails.
+    /// Returns true to go ahead.
+    pub fn confirm_replace(&self) -> bool {
         if !self.confirm_untitled_edits() {
-            return;
+            return false;
         }
         match self.flush(Prompt::Ask) {
-            SaveResult::Saved => {}
-            SaveResult::Cancelled => return,
+            SaveResult::Saved => true,
+            SaveResult::Cancelled => false,
             SaveResult::Failed => {
-                let choice = self.alert(
+                self.alert(
                     "The document could not be saved.",
                     "If you open another document now, your latest changes will be lost.",
                     &["Cancel", "Open Anyway"],
                     0,
-                );
-                if choice != 1 {
-                    return;
-                }
+                ) == 1
             }
+        }
+    }
+
+    /// Opens the file at `path` as the document (after `confirm_replace`).
+    /// Returns false when cancelled or the file could not be opened. A
+    /// path that is already the open document just succeeds.
+    pub fn open_path(&self, path: &Path) -> bool {
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if self
+            .document_path()
+            .is_some_and(|open| canonical(&open) == canonical(path))
+        {
+            return true;
+        }
+        if !self.confirm_replace() {
+            return false;
+        }
+        match Document::open(path) {
+            Ok(doc) => {
+                self.load(doc);
+                true
+            }
+            Err(err) => {
+                self.alert(
+                    &format!("“{}” could not be opened.", path.display()),
+                    &err.to_string(),
+                    &["OK"],
+                    0,
+                );
+                false
+            }
+        }
+    }
+
+    /// File > Open…: make sure nothing unsaved is lost, then pick another.
+    pub fn open_file(&self) {
+        if !self.confirm_replace() {
+            return;
         }
         let panel = NSOpenPanel::openPanel(self.mtm());
         panel.setCanChooseDirectories(false);
@@ -920,7 +972,7 @@ impl AppDelegate {
 
     /// Runs `f` (a modal panel/alert) with background checks paused; a
     /// check that arrived meanwhile runs right after.
-    fn run_modal<T>(&self, f: impl FnOnce() -> T) -> T {
+    pub fn run_modal<T>(&self, f: impl FnOnce() -> T) -> T {
         let modal = &self.ivars().modal;
         let was = modal.replace(true);
         let result = f();
@@ -942,7 +994,7 @@ impl AppDelegate {
 
     /// A modal alert; returns the index of the clicked button. Return
     /// activates `buttons[default]`.
-    fn alert(&self, message: &str, info: &str, buttons: &[&str], default: usize) -> usize {
+    pub fn alert(&self, message: &str, info: &str, buttons: &[&str], default: usize) -> usize {
         let alert = NSAlert::new(self.mtm());
         alert.setMessageText(&NSString::from_str(message));
         alert.setInformativeText(&NSString::from_str(info));

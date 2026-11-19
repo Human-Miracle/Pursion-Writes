@@ -97,6 +97,15 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   deletes the file, so run it on a scratch copy in its own folder.
 - File > Open… is ⌘⇧O (⌘O is reserved for the quick switcher); File > Save
   is ⌘S.
+- Library harness (`library.rs`, `switcher.rs`, `search_panel.rs`):
+  `PURSION_LIBRARY=<dir>` opens a folder as the library (sidebar shown);
+  `PURSION_QUICKOPEN=<query>` / `PURSION_SEARCH=<query>` open the ⌘O / ⌘⇧F
+  panels at launch and `PURSION_SNAPSHOT_PANEL=<png>` renders the panel (a
+  separate window `PURSION_SNAPSHOT` does not capture);
+  `PURSION_LIBRARY_SELFTEST=1` drives sidebar, watcher, wiki-link ⌘-click,
+  Quick Open, search and New against the library (use a scratch copy).
+  Shortcuts: ⌘N New, ⌥⌘O Open Folder as Library…, ⌘O Quick Open, ⌘⇧F Search,
+  ⌘⇧L sidebar. The last library is stored in `pursion.libraryPath`.
 - Startup logs on stderr report the body font and `TextKit 2`. Never call
   `-[NSTextView layoutManager]`: it silently drops the view to TextKit 1.
 

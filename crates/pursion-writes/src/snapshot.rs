@@ -51,10 +51,19 @@ fn capture(mtm: MainThreadMarker, path: &std::path::Path) {
         eprintln!("snapshot: no window to capture");
         return;
     };
+    write_png(&view, path);
+    log_caret(&view);
+}
+
+/// The caret is not in the bitmap, so report its geometry instead: the
+/// macOS 14+ `NSTextInsertionIndicator` frames (or that the legacy
+/// `drawInsertionPointInRect:` path is in use).
+/// Renders `view` to a PNG at `path`. Returns true when written.
+pub fn write_png(view: &NSView, path: &std::path::Path) -> bool {
     let bounds = view.bounds();
     let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(bounds) else {
         eprintln!("snapshot: could not create bitmap");
-        return;
+        return false;
     };
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
     // SAFETY: an empty properties dictionary is valid for every file type.
@@ -69,12 +78,9 @@ fn capture(mtm: MainThreadMarker, path: &std::path::Path) {
     } else {
         eprintln!("snapshot: failed to write {}", path.display());
     }
-    log_caret(&view);
+    written
 }
 
-/// The caret is not in the bitmap, so report its geometry instead: the
-/// macOS 14+ `NSTextInsertionIndicator` frames (or that the legacy
-/// `drawInsertionPointInRect:` path is in use).
 fn log_caret(content_view: &NSView) {
     let text_view = content_view
         .downcast_ref::<NSScrollView>()

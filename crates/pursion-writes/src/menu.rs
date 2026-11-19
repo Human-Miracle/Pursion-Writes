@@ -91,7 +91,9 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         mtm,
         "File",
         &[
+            crate::library::new_item(mtm),
             item_with_modifiers(mtm, "Open…", sel!(openFile:), "o", cmd_shift),
+            crate::library::open_library_item(mtm),
             sep(),
             item(mtm, "Save", sel!(saveFile:), "s"),
             item(mtm, "Close", sel!(performClose:), "w"),
@@ -127,7 +129,13 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
     app.setWindowsMenu(Some(&window_menu));
 
     let main = NSMenu::new(mtm);
-    for top in [app_item, file_item, edit_item, window_item] {
+    for top in [
+        app_item,
+        file_item,
+        edit_item,
+        crate::library::go_menu(mtm),
+        window_item,
+    ] {
         main.addItem(&top);
     }
     main
