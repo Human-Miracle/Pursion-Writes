@@ -895,6 +895,9 @@ impl AppDelegate {
     /// so nothing is lost either way. The alert is latched: until resolved,
     /// autosave and the watcher do not show it again.
     fn resolve_conflict(&self, disk_text: String) -> SaveResult {
+        // One stamp for the name promised in the alert and the file written,
+        // even if the minute changes while the alert is up.
+        let stamp = conflict_stamp();
         let (title, copy_name) = {
             let mut session = self.ivars().session.borrow_mut();
             let Some(session) = session.as_mut() else {
@@ -902,7 +905,7 @@ impl AppDelegate {
             };
             session.conflict = true;
             let copy_name = session.doc.path().map(|p| {
-                conflict_copy_path(p, &conflict_stamp())
+                conflict_copy_path(p, &stamp)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default()
@@ -937,10 +940,25 @@ impl AppDelegate {
             } else {
                 session.doc.text()
             };
-            session.doc.save_conflict_copy(loser, &conflict_stamp())
+            session.doc.save_conflict_copy(loser, &stamp)
         };
         match copied {
-            Ok(path) => eprintln!("{APP_NAME}: kept the other version as {}", path.display()),
+            Ok(path) => {
+                eprintln!("{APP_NAME}: kept the other version as {}", path.display());
+                let written = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if written != copy_name {
+                    // Another copy took the promised name meanwhile.
+                    self.alert(
+                        "The other version was saved under a different name.",
+                        &format!("It is next to the file as “{written}”."),
+                        &["OK"],
+                        0,
+                    );
+                }
+            }
             Err(err) => {
                 self.alert(
                     "The conflict copy could not be saved.",

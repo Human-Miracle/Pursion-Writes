@@ -24,6 +24,7 @@ pursion-search = { path = "crates/pursion-search" }
 thiserror = "2.0.21"
 notify = "8.2.2"
 unicode-segmentation = "1.13.3"
+unicode-normalization = "0.1.26"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 nucleo-matcher = "0.3.1"
 tempfile = "3.27.0"

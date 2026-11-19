@@ -1,16 +1,21 @@
 //! Stats overlay (⌥⌘I): a quiet label in the bottom-right corner with
 //! words, characters and reading time of the document, or of the selection
 //! while one exists. Hidden by default; the choice is persisted
-//! (`pursion.showStats`). Updates are throttled to one per
-//! [`THROTTLE_SECONDS`] while typing or moving the selection.
+//! (`pursion.showStats`). Updates are debounced: one recount
+//! [`DEBOUNCE_SECONDS`] after the last edit or selection change. A large
+//! document is counted on a background thread (a 1 MB note takes ~20 ms)
+//! from a `String` snapshot; results are applied in request order and an
+//! older result never replaces a newer one.
 //!
 //! The counting is plain Rust ([`count`], [`summary`]); the label is the
 //! only AppKit part.
 
 use std::cell::Cell;
 use std::ptr::NonNull;
+use std::time::Instant;
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
@@ -29,8 +34,11 @@ use crate::theme::Theme;
 
 /// Average silent reading speed used for the reading time.
 pub const WORDS_PER_MINUTE: f64 = 230.0;
-/// Minimum time between two recounts while the text changes.
-pub const THROTTLE_SECONDS: f64 = 0.15;
+/// Quiet time after the last change before the counts are refreshed.
+pub const DEBOUNCE_SECONDS: f64 = 0.15;
+/// Texts up to this many bytes are counted on the main thread (well under
+/// a millisecond); larger ones on a background thread.
+const SYNC_COUNT_BYTES: usize = 64 * 1024;
 /// Fade duration of the overlay.
 const FADE_SECONDS: f64 = 0.25;
 /// Distance of the label from the window's right and bottom edges.
@@ -148,8 +156,13 @@ pub struct StatsOverlay {
     /// The scroll view hosting the label (the label overlays its corner).
     host: Retained<NSScrollView>,
     visible: Cell<bool>,
-    /// A throttled update is already scheduled.
+    /// A debounced update is already scheduled.
     pending: Cell<bool>,
+    /// When the last recount was requested (the debounce restarts from it).
+    last_request: Cell<Instant>,
+    /// Number of the latest recount started, and of the one shown.
+    started: Cell<u64>,
+    shown: Cell<u64>,
     /// Keeps the selection observer alive (the centre holds it weakly).
     _observer: Retained<StatsObserver>,
 }
@@ -202,6 +215,9 @@ impl StatsOverlay {
             host: host.retain(),
             visible: Cell::new(false),
             pending: Cell::new(false),
+            last_request: Cell::new(Instant::now()),
+            started: Cell::new(0),
+            shown: Cell::new(0),
             _observer: observer,
         }
     }
@@ -216,7 +232,8 @@ impl StatsOverlay {
         self.visible.set(on);
         if on {
             self.label.setHidden(false);
-            self.show(&text());
+            let seq = self.next_seq();
+            self.apply(seq, &text());
             self.label.animator().setAlphaValue(1.0);
         } else {
             self.label.animator().setAlphaValue(0.0);
@@ -242,30 +259,91 @@ impl StatsOverlay {
         }
     }
 
-    /// Asks for a recount; coalesces calls within [`THROTTLE_SECONDS`].
+    /// Asks for a recount [`DEBOUNCE_SECONDS`] after the last request.
     pub fn request_update(&self) {
-        if !self.visible.get() || self.pending.replace(true) {
+        if !self.visible.get() {
             return;
         }
+        self.last_request.set(Instant::now());
+        if !self.pending.replace(true) {
+            self.schedule(DEBOUNCE_SECONDS);
+        }
+    }
+
+    fn schedule(&self, seconds: f64) {
         let block = RcBlock::new(move |_timer: NonNull<NSTimer>| {
             with_app(|app| {
                 if let Some(stats) = app.stats() {
-                    stats.pending.set(false);
-                    stats.update_now(app);
+                    stats.debounce_fired(app);
                 }
             });
         });
         // SAFETY: as above, the block only calls back via `with_app`.
         let _timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(THROTTLE_SECONDS, false, &block)
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(seconds, false, &block)
         };
     }
 
-    /// Recounts immediately (when visible) from the text view's contents.
-    pub fn update_now(&self, app: &crate::delegate::AppDelegate) {
-        if self.visible.get() {
-            self.show(&current_summary(app));
+    fn debounce_fired(&self, app: &crate::delegate::AppDelegate) {
+        let idle = self.last_request.get().elapsed().as_secs_f64();
+        if self.visible.get() && idle < DEBOUNCE_SECONDS {
+            // Changed again meanwhile: wait for the rest of the quiet time.
+            self.schedule((DEBOUNCE_SECONDS - idle).max(0.01));
+            return;
         }
+        self.pending.set(false);
+        self.update_now(app);
+    }
+
+    /// Recounts (when visible): a selection or a small document right away,
+    /// a large document on a background thread.
+    pub fn update_now(&self, app: &crate::delegate::AppDelegate) {
+        if !self.visible.get() {
+            return;
+        }
+        let seq = self.next_seq();
+        if let Some(selected) = selected_text(app) {
+            self.apply(seq, &format!("Selection · {}", summary(count(&selected))));
+            return;
+        }
+        let text = app
+            .document_text()
+            .or_else(|| app.editor().map(|e| e.text_view.string().to_string()))
+            .unwrap_or_default();
+        if text.len() <= SYNC_COUNT_BYTES {
+            self.apply(seq, &summary(count(&text)));
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("pursion-stats".into())
+            .spawn(move || {
+                let label = summary(count(&text));
+                DispatchQueue::main().exec_async(move || {
+                    with_app(|app| {
+                        if let Some(stats) = app.stats() {
+                            stats.apply(seq, &label);
+                        }
+                    });
+                });
+            });
+        if let Err(err) = spawned {
+            eprintln!("{}: stats thread failed: {err}", crate::APP_NAME);
+        }
+    }
+
+    fn next_seq(&self) -> u64 {
+        let seq = self.started.get() + 1;
+        self.started.set(seq);
+        seq
+    }
+
+    /// Shows the result of recount `seq` unless a newer one is already up.
+    fn apply(&self, seq: u64, text: &str) {
+        if seq <= self.shown.get() || !self.visible.get() {
+            return;
+        }
+        self.shown.set(seq);
+        self.show(text);
     }
 
     fn show(&self, text: &str) {
@@ -295,6 +373,19 @@ impl StatsOverlay {
     pub fn label_text(&self) -> String {
         self.label.stringValue().to_string()
     }
+}
+
+/// The selected text, if the selection is not empty.
+fn selected_text(app: &crate::delegate::AppDelegate) -> Option<String> {
+    let editor = app.editor()?;
+    let selection = editor.text_view.selectedRange();
+    (selection.length > 0).then(|| {
+        editor
+            .text_view
+            .string()
+            .substringWithRange(selection)
+            .to_string()
+    })
 }
 
 /// Counts for the selection if there is one, else the whole text.

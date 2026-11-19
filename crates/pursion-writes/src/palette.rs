@@ -192,8 +192,8 @@ define_class!(
 
         // SAFETY: matches `-drawRect:`.
         #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
-            self.draw_rows();
+        fn draw_rect(&self, dirty: NSRect) {
+            self.draw_rows(dirty);
         }
     }
 );
@@ -297,15 +297,35 @@ impl RowList {
         self.scrollRectToVisible(rect);
     }
 
-    fn draw_rows(&self) {
+    /// Draws only the rows intersecting `dirty` (in a large sidebar the
+    /// view is the whole document, rows × height, and AppKit asks for the
+    /// visible strip), so a draw costs the visible rows, not the library.
+    fn draw_rows(&self, dirty: NSRect) {
         let iv = self.ivars();
         let rows = iv.rows.borrow();
         let h = iv.row_height.get();
+        if h <= 0.0 {
+            return;
+        }
         let bounds = self.bounds();
         let two_line = iv.style.get() == RowStyle::TwoLine;
         let column = iv.glyph_column.get();
         let top = iv.scroll_top.get();
-        for (slot, row) in rows.iter().skip(top).enumerate() {
+        let min_y = dirty.origin.y.max(0.0);
+        let max_y = (dirty.origin.y + dirty.size.height).min(bounds.size.height);
+        if max_y <= min_y {
+            return;
+        }
+        // Both are small non-negative whole numbers (row slots).
+        let first = (min_y / h).floor() as usize;
+        let last = (max_y / h).ceil() as usize;
+        for (slot, row) in rows
+            .iter()
+            .enumerate()
+            .skip(top + first)
+            .take(last.saturating_sub(first))
+            .map(|(i, r)| (i - top, r))
+        {
             let y = slot as f64 * h;
             if y >= bounds.size.height {
                 break;

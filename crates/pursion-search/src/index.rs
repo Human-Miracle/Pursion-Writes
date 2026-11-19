@@ -5,15 +5,20 @@
 //! scan is fast enough; swap the internals for an inverted index only if
 //! profiling demands it — the public API must not change.
 //!
-//! Case-insensitivity: every note is stored together with a lowercased copy
-//! (per-char `to_lowercase`, which can expand a char, e.g. `İ` -> `i̇`). For
-//! non-ASCII notes a per-char map from folded byte offsets back to original
-//! byte offsets keeps reported ranges exact. ASCII notes need no map.
+//! Case- and normalization-insensitivity: every note is stored together with
+//! a folded copy: lowercased (per-char `to_lowercase`, which can expand a
+//! char, e.g. `İ` -> `i̇`) and NFC-normalized, so NFD text (macOS file names,
+//! some pasted text) matches an NFC query and vice versa. Folding works per
+//! segment (a starter plus its combining marks); for non-ASCII notes a
+//! per-segment map from folded byte offsets back to original byte offsets
+//! keeps reported ranges exact. ASCII notes need no map.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use pursion_core::text::{utf16_len, Utf16Cursor, Utf16Range};
+use unicode_normalization::char::canonical_combining_class;
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 /// One occurrence of the query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +77,8 @@ impl Doc {
     }
 }
 
-/// Lowercases `s` per char and records how to map folded byte offsets back to
+/// Folds `s` (lowercase + NFC, per segment = starter plus following
+/// combining marks) and records how to map folded byte offsets back to
 /// original ones (`None` for ASCII input, where offsets are identical).
 fn fold_with_map(s: &str) -> (String, Option<Vec<(u32, u32)>>) {
     if s.is_ascii() {
@@ -80,11 +86,27 @@ fn fold_with_map(s: &str) -> (String, Option<Vec<(u32, u32)>>) {
     }
     let mut folded = String::with_capacity(s.len());
     let mut map = Vec::with_capacity(s.len());
+    let mut seg_start = 0usize;
     for (ob, ch) in s.char_indices() {
-        map.push((folded.len() as u32, ob as u32));
-        folded.extend(ch.to_lowercase());
+        if ob > seg_start && canonical_combining_class(ch) == 0 {
+            push_segment(&s[seg_start..ob], seg_start, &mut folded, &mut map);
+            seg_start = ob;
+        }
+    }
+    if seg_start < s.len() {
+        push_segment(&s[seg_start..], seg_start, &mut folded, &mut map);
     }
     (folded, Some(map))
+}
+
+fn push_segment(seg: &str, orig_start: usize, folded: &mut String, map: &mut Vec<(u32, u32)>) {
+    map.push((folded.len() as u32, orig_start as u32));
+    let lower = seg.chars().flat_map(char::to_lowercase);
+    if is_nfc_quick(lower.clone()) == IsNormalized::Yes {
+        folded.extend(lower);
+    } else {
+        folded.extend(lower.nfc());
+    }
 }
 
 fn fold(s: &str) -> String {
@@ -135,7 +157,8 @@ impl SearchIndex {
         self.docs.is_empty()
     }
 
-    /// Case-insensitive (per-char Unicode lowercase) substring search. Returns
+    /// Case-insensitive (per-char Unicode lowercase) and normalization-
+    /// insensitive (NFC) substring search. Returns
     /// at most `limit` hits ordered by path, then position. Matches are
     /// non-overlapping and never span lines (a query containing a line break
     /// matches nothing). Whitespace-only queries return no hits.
@@ -258,6 +281,21 @@ mod tests {
     fn slice16(s: &str, r: Utf16Range) -> String {
         let u: Vec<u16> = s.encode_utf16().collect();
         String::from_utf16_lossy(&u[r.start..r.end])
+    }
+
+    #[test]
+    fn nfc_and_nfd_match_each_other_with_exact_ranges() {
+        let nfd = "x Cafe\u{301} menu";
+        let nfc = "x Caf\u{e9} menu";
+        let i = idx(&[("/a", nfd), ("/b", nfc)]);
+        for q in ["caf\u{e9}", "CAFE\u{301}"] {
+            let h = i.search(q, 10);
+            assert_eq!(h.len(), 2, "{q:?}");
+            assert_eq!(slice16(nfd, h[0].range), "Cafe\u{301}");
+            assert_eq!(slice16(nfc, h[1].range), "Caf\u{e9}");
+        }
+        // A bare base letter does not match its accented form.
+        assert!(i.search("cafe ", 10).is_empty());
     }
 
     #[test]

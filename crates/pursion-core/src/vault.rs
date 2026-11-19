@@ -65,9 +65,14 @@ impl Vault {
         visible && ext_ok
     }
 
-    /// True if `path` is inside the vault root (lexical check, no I/O).
+    /// True if `path` is inside the vault root (lexical check, no I/O). A
+    /// path with a `..` component is never inside: `<root>/../x` starts with
+    /// the root but names a file outside it.
     pub fn contains(&self, path: &Path) -> bool {
         path.starts_with(&self.root)
+            && !path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
     }
 
     /// Recursively lists all notes, sorted by `rel_path`. Unreadable
@@ -132,6 +137,17 @@ impl Vault {
         }
     }
 
+    /// Like [`Vault::create_note`], but first creates `dir` (and its parents)
+    /// under the root. The path is validated before anything is created, so
+    /// a `dir` with `..` or an absolute path creates nothing.
+    pub fn create_note_creating_dirs(&self, dir: &Path, title: &str) -> Result<PathBuf> {
+        let path = self.note_path(dir, title)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| CoreError::io(parent, e))?;
+        }
+        self.create_note(dir, title)
+    }
+
     /// Renames a note in place to `<new_title>.<same extension>`.
     pub fn rename_note(&self, from: &Path, new_title: &str) -> Result<PathBuf> {
         if !self.contains(from) {
@@ -154,9 +170,12 @@ impl Vault {
         let dir_abs = self.root.join(dir);
         if dir.is_absolute()
             || !self.contains(&dir_abs)
-            || dir
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || dir.components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
         {
             return Err(CoreError::InvalidPath(dir_abs));
         }
@@ -220,6 +239,27 @@ mod tests {
         assert!(v.create_note(Path::new(""), "a/b").is_err());
         let q = v.rename_note(&p, "Final").unwrap();
         assert_eq!(q.file_name().unwrap(), "Final.md");
+    }
+
+    #[test]
+    fn create_note_creating_dirs_validates_before_creating() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(base.join("vault")).unwrap();
+        let v = Vault::open(base.join("vault")).unwrap();
+        let p = v
+            .create_note_creating_dirs(Path::new("a/b"), "Note")
+            .unwrap();
+        assert_eq!(p, v.root().join("a/b/Note.md"));
+        assert!(p.is_file());
+        assert!(v
+            .create_note_creating_dirs(Path::new("../../x/y"), "Note")
+            .is_err());
+        assert!(!base.join("x").exists());
+        assert!(v
+            .create_note_creating_dirs(Path::new("/tmp/abs"), "Note")
+            .is_err());
+        assert!(v.rename_note(&v.root().join("../x.md"), "y").is_err());
     }
 
     #[test]

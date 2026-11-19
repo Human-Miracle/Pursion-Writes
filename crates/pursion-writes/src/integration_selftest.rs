@@ -305,8 +305,11 @@ fn step_typewriter_interplay(app: &AppDelegate) {
 }
 
 fn step_cleanup(app: &AppDelegate) {
-    // Leave the fixtures first, so deleting them changes no open note.
-    library::new_note(app);
+    // Leave the fixtures first, so deleting them changes no open note
+    // (an untitled note: New would create a file in the library).
+    if app.confirm_replace() {
+        library::new_untitled_note(app);
+    }
     for name in ["int-a", "int-b", "int-c"] {
         let _ = std::fs::remove_file(note(name));
     }

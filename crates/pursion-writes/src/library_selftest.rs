@@ -210,10 +210,34 @@ fn step_search_open(app: &AppDelegate) {
 
 fn step_new_and_toggle(app: &AppDelegate) {
     library::new_note(app);
+    let created = app.document_path();
+    check(
+        created.as_ref().is_some_and(|p| {
+            p.is_file()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("Untitled"))
+                && std::fs::canonicalize(p.parent().unwrap_or(p)).ok()
+                    == std::fs::canonicalize(root()).ok()
+        }),
+        "New creates Untitled.md in the library and opens it",
+    );
+    check(
+        library::sidebar_rows_for_selftest()
+            .iter()
+            .any(|r| r.1.starts_with("Untitled")),
+        "the new note is listed in the sidebar",
+    );
+    // Leave it for an untitled document, then remove the file.
+    if app.confirm_replace() {
+        library::new_untitled_note(app);
+    }
     check(
         app.document_path().is_none(),
-        "New creates an untitled note",
+        "untitled document without a library file",
     );
+    if let Some(path) = created {
+        let _ = std::fs::remove_file(path);
+    }
     check(
         library::save_panel_defaults().is_some_and(|(dir, _)| {
             std::fs::canonicalize(&dir).ok() == std::fs::canonicalize(root()).ok()

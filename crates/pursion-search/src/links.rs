@@ -3,6 +3,7 @@
 //! Recognised links:
 //! * `[[Note Title]]`, `[[Note Title|alias]]` and `[[Note Title#Heading]]` —
 //!   resolved by file stem, case-insensitively, anywhere in the vault.
+//!   Names and paths are compared NFC-normalized (NFD == NFC).
 //! * `[text](relative/path.md)` — resolved relative to the linking note.
 //!   External URLs (with a scheme), in-page `#anchors` and images are ignored.
 //!
@@ -13,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use pursion_core::text::{Utf16Cursor, Utf16Range};
+use unicode_normalization::UnicodeNormalization;
 
 /// Where a link points, before resolution.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -316,9 +318,26 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// Folds a note name or path for comparison: lowercase, NFC-normalized
+/// (an NFD `e\u{301}` equals the NFC `é`). Used for wiki-link resolution
+/// here and in the app.
+pub fn fold_name(s: &str) -> String {
+    s.to_lowercase().nfc().collect()
+}
+
+/// Lowercased, NFC-normalized name without a trailing `.md`.
 fn lower_no_ext(s: &str) -> String {
-    let l = s.to_lowercase();
+    let l = fold_name(s);
     l.strip_suffix(".md").map(str::to_owned).unwrap_or(l)
+}
+
+/// `p` with every component NFC-normalized (macOS stores names as NFD on
+/// some volumes; links may be typed either way).
+fn nfc_path(p: &Path) -> PathBuf {
+    match p.to_str() {
+        Some(s) => PathBuf::from(s.nfc().collect::<String>()),
+        None => p.to_path_buf(),
+    }
 }
 
 /// Does `link` found in `source` point at the note `target`?
@@ -334,11 +353,11 @@ fn resolves_to(link: &Link, source: &Path, target: &Path) -> bool {
             full == name || full.ends_with(&format!("/{name}"))
         }
         LinkTarget::Path(rel) => {
-            let joined = match source.parent() {
+            let joined = nfc_path(&match source.parent() {
                 Some(dir) => normalize(&dir.join(rel)),
                 None => normalize(rel),
-            };
-            let t = normalize(target);
+            });
+            let t = nfc_path(&normalize(target));
             if joined == t {
                 return true;
             }

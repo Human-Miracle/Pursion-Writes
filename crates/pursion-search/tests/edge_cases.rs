@@ -230,7 +230,6 @@ fn index_combining_mark_text_matches_nfd_query() {
 }
 
 #[test]
-#[ignore = "BUG: SearchIndex compares raw code points, so an NFC query (\"café\") does not find NFD text (\"cafe\u{301}\"), which is how macOS stores names and often pasted text"]
 fn index_nfc_query_finds_nfd_text() {
     let i = index_of(&[("/v/a.md", "Cafe\u{301} menu")]);
     assert_eq!(i.search("caf\u{e9}", 10).len(), 1);
@@ -421,7 +420,6 @@ fn updating_a_note_replaces_its_outgoing_links() {
 }
 
 #[test]
-#[ignore = "BUG: link resolution compares raw paths and names, so an NFD wiki link ([[Cafe\u{301}]]) does not resolve to a note stored as NFC (\"Café.md\")"]
 fn nfd_wiki_link_resolves_to_nfc_note() {
     let mut g = LinkGraph::new();
     g.update(Path::new("/v/index.md"), "[[Cafe\u{301}]]");

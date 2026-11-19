@@ -20,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,11 +33,13 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSScrollView,
     NSScrollerStyle, NSTextField, NSView, NSWindow,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSAttributedString, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
+};
 use pursion_core::{
     CoreError, Document, RecursiveMode, Utf16Range, Vault, VaultEntry, VaultWatcher,
 };
-use pursion_search::links::parse_links;
+use pursion_search::links::{fold_name, parse_links};
 use pursion_search::{IndexRequest, IndexWorker, Link, LinkTarget};
 
 use crate::delegate::{with_app, AppDelegate};
@@ -169,9 +171,7 @@ pub fn resolve_wiki<'a>(
     name: &str,
     near: Option<&Path>,
 ) -> Option<&'a VaultEntry> {
-    let wanted = strip_note_extension(name.trim())
-        .trim_matches('/')
-        .to_lowercase();
+    let wanted = fold_name(strip_note_extension(name.trim()).trim_matches('/'));
     if wanted.is_empty() {
         return None;
     }
@@ -182,9 +182,9 @@ pub fn resolve_wiki<'a>(
         .filter(|e| {
             if by_path {
                 let rel = e.rel_path.with_extension("");
-                rel.to_string_lossy().to_lowercase() == wanted
+                fold_name(&rel.to_string_lossy()) == wanted
             } else {
-                e.title.to_lowercase() == wanted
+                fold_name(&e.title) == wanted
             }
         })
         .min_by_key(|e| {
@@ -249,6 +249,9 @@ struct Library {
     last_dir: PathBuf,
     worker: Arc<IndexWorker>,
     _watcher: Option<VaultWatcher>,
+    /// Number of the newest watcher listing applied (older ones that land
+    /// late are dropped).
+    listing_seq: u64,
 }
 
 thread_local! {
@@ -433,6 +436,11 @@ struct Chrome {
     faces: Faces,
     colors: PaletteColors,
     visible: Cell<bool>,
+    /// The library changed while the sidebar was hidden: rebuild on show.
+    stale: Cell<bool>,
+    /// Row titles already styled, by name (a library re-listing restyles
+    /// only names it has not seen).
+    names: RefCell<HashMap<String, Retained<NSAttributedString>>>,
 }
 
 impl Chrome {
@@ -456,6 +464,9 @@ impl Chrome {
     /// Slides the sidebar in or out (or jumps, without `animate`).
     fn set_visible(&self, visible: bool, animate: bool) {
         self.visible.set(visible);
+        if visible && self.stale.get() {
+            rebuild_sidebar();
+        }
         let (sidebar, editor) = self.frames(visible);
         if animate {
             NSAnimationContext::beginGrouping();
@@ -585,6 +596,8 @@ pub fn install_chrome(
         faces,
         colors,
         visible: Cell::new(false),
+        stale: Cell::new(false),
+        names: RefCell::new(HashMap::new()),
     };
     CHROME.with(|c| *c.borrow_mut() = Some(Rc::new(chrome)));
 }
@@ -619,10 +632,18 @@ fn defaults_set_string(key: &str, value: &str) {
 // ----- Sidebar ---------------------------------------------------------------------------
 
 /// Redraws the sidebar rows from the library state.
+///
+/// Skipped while the sidebar is hidden (it is marked stale and rebuilt
+/// when shown). Titles are styled once per name and cached.
 fn rebuild_sidebar() {
     let Some(chrome) = chrome() else {
         return;
     };
+    if !chrome.visible.get() {
+        chrome.stale.set(true);
+        return;
+    }
+    chrome.stale.set(false);
     let Some((rows, expanded, current, name, empty)) = with_lib(|lib| {
         lib.rows = build_rows(&lib.entries, &lib.expanded);
         (
@@ -642,6 +663,12 @@ fn rebuild_sidebar() {
     chrome.title.setStringValue(&NSString::from_str(&name));
     let colors = &chrome.colors;
     let mut selected = None;
+    let glyph = |g: &str| styled(g, &chrome.faces, &colors.dim, &colors.dim, &[]);
+    let (open_glyph, closed_glyph) = (glyph("▾"), glyph("▸"));
+    let mut names = chrome.names.borrow_mut();
+    if names.len() > 2 * rows.len() + 256 {
+        names.clear(); // renamed / deleted notes: drop old titles
+    }
     let mut view_rows: Vec<Row> = rows
         .iter()
         .enumerate()
@@ -650,13 +677,7 @@ fn rebuild_sidebar() {
                 RowKind::Folder(rel) => {
                     let open = expanded.contains(rel);
                     (
-                        Some(styled(
-                            if open { "▾" } else { "▸" },
-                            &chrome.faces,
-                            &colors.dim,
-                            &colors.dim,
-                            &[],
-                        )),
+                        Some(if open { &open_glyph } else { &closed_glyph }.clone()),
                         runs(&[]),
                     )
                 }
@@ -667,14 +688,21 @@ fn rebuild_sidebar() {
                     (None, runs(&[]))
                 }
             };
+            let primary = names
+                .entry(row.name.clone())
+                .or_insert_with(|| {
+                    styled(&row.name, &chrome.faces, &colors.text, &colors.text, &hl)
+                })
+                .clone();
             Row {
                 indent: row.depth as f64 * INDENT,
                 glyph,
-                primary: styled(&row.name, &chrome.faces, &colors.text, &colors.text, &hl),
+                primary,
                 secondary: None,
             }
         })
         .collect();
+    drop(names);
     if empty {
         view_rows.push(Row {
             indent: 0.0,
@@ -792,9 +820,23 @@ pub fn open_library(app: &AppDelegate, path: &Path, remember: bool, show: bool) 
             last_dir,
             worker,
             _watcher: watcher,
+            listing_seq: 0,
         }))
     });
-    drop(previous);
+    if let Some(old) = previous {
+        // Stop watching now; the old index worker drains its queue before
+        // its thread exits, so let that join happen off the main thread.
+        let Library {
+            worker, _watcher, ..
+        } = old;
+        drop(_watcher);
+        let joined = std::thread::Builder::new()
+            .name("pursion-index-drop".into())
+            .spawn(move || drop(worker));
+        if let Err(err) = joined {
+            eprintln!("{APP_NAME}: could not retire the old index thread: {err}");
+        }
+    }
     on_document_loaded(app);
     rebuild_sidebar();
     if show {
@@ -808,16 +850,20 @@ pub fn open_library(app: &AppDelegate, path: &Path, remember: bool, show: bool) 
     true
 }
 
-/// Reads `paths` on a background thread and feeds them to the index.
+/// Reads `paths` on a background thread and feeds them to the index. It
+/// holds the worker weakly and stops once the library is replaced.
 fn index_files(worker: &Arc<IndexWorker>, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
-    let worker = Arc::clone(worker);
+    let worker = Arc::downgrade(worker);
     let spawned = std::thread::Builder::new()
         .name("pursion-indexer".into())
         .spawn(move || {
             for path in paths {
+                let Some(worker) = worker.upgrade() else {
+                    return;
+                };
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     worker.send(IndexRequest::Upsert { path, text });
                 }
@@ -832,22 +878,26 @@ fn index_files(worker: &Arc<IndexWorker>, paths: Vec<PathBuf>) {
 /// re-listing, whose result the main thread diffs ([`apply_listing`]).
 fn start_watcher(vault: &Vault) -> Option<VaultWatcher> {
     let queued = Arc::new(AtomicBool::new(false));
+    let seq = Arc::new(AtomicU64::new(0));
     let listing_vault = vault.clone();
     let on_event = move |_event| {
         if queued.swap(true, Ordering::AcqRel) {
             return;
         }
         let queued = Arc::clone(&queued);
+        let seq = Arc::clone(&seq);
         let vault = listing_vault.clone();
         std::thread::spawn(move || {
             std::thread::sleep(SYNC_DELAY);
-            // Events during the listing start the next round.
+            // Events during the listing start the next round, which may
+            // overlap this one; the number orders their results.
             queued.store(false, Ordering::Release);
+            let n = seq.fetch_add(1, Ordering::AcqRel) + 1;
             match vault.list() {
                 Ok(list) => {
                     let root = vault.root().to_path_buf();
                     DispatchQueue::main().exec_async(move || {
-                        with_app(|app| apply_listing(app, &root, list));
+                        with_app(|app| apply_listing(app, &root, list, Some(n)));
                     });
                 }
                 Err(err) => eprintln!("{APP_NAME}: library re-listing failed: {err}"),
@@ -863,29 +913,43 @@ fn start_watcher(vault: &Vault) -> Option<VaultWatcher> {
     }
 }
 
-/// A fresh listing of the library arrived (main thread): update the sidebar
-/// and the index with whatever changed.
-pub fn apply_listing(app: &AppDelegate, root: &Path, list: Vec<VaultEntry>) {
+/// A fresh listing of the library arrived (main thread): update the index
+/// with whatever changed, and the sidebar only when notes were added,
+/// removed or renamed (a save changes just a modified time). `seq` numbers
+/// watcher listings; one older than the last applied is dropped. Listings
+/// made on the main thread pass `None`.
+pub fn apply_listing(app: &AppDelegate, root: &Path, list: Vec<VaultEntry>, seq: Option<u64>) {
     let change = with_lib(|lib| {
         if lib.vault.root() != root {
             return None;
+        }
+        if let Some(n) = seq {
+            if n < lib.listing_seq {
+                return None;
+            }
+            lib.listing_seq = n;
         }
         let (changed, removed) = diff_entries(&lib.entries, &list);
         if changed.is_empty() && removed.is_empty() {
             return None;
         }
+        // Both listings are sorted by `rel_path`.
+        let same_notes = lib.entries.len() == list.len()
+            && lib.entries.iter().zip(&list).all(|(a, b)| a.path == b.path);
         lib.entries = list;
-        Some((changed, removed, Arc::clone(&lib.worker)))
+        Some((changed, removed, Arc::clone(&lib.worker), !same_notes))
     })
     .flatten();
-    let Some((changed, removed, worker)) = change else {
+    let Some((changed, removed, worker, notes_changed)) = change else {
         return;
     };
     for path in removed {
         worker.send(IndexRequest::Remove { path });
     }
     index_files(&worker, changed);
-    rebuild_sidebar();
+    if notes_changed {
+        rebuild_sidebar();
+    }
     // The open note may have just been created or renamed into the library.
     on_document_loaded(app);
 }
@@ -898,8 +962,9 @@ pub fn on_document_loaded(app: &AppDelegate) {
     let current = app
         .document_path()
         .and_then(|p| std::fs::canonicalize(p).ok());
-    let changed = with_lib(|lib| {
+    let update = with_lib(|lib| {
         let inside = current.as_ref().filter(|p| lib.vault.contains(p));
+        let mut expanded = false;
         if let Some(path) = inside {
             if let Some(dir) = path.parent() {
                 lib.last_dir = dir.to_path_buf();
@@ -908,18 +973,36 @@ pub fn on_document_loaded(app: &AppDelegate) {
                     let mut acc = PathBuf::new();
                     for part in rel.components() {
                         acc.push(part);
-                        lib.expanded.insert(acc.clone());
+                        expanded |= lib.expanded.insert(acc.clone());
                     }
                 }
             }
         }
         let new = inside.cloned();
-        let changed = lib.current != new;
-        lib.current = new;
-        changed
-    });
-    if changed == Some(true) {
-        rebuild_sidebar();
+        if lib.current == new && !expanded {
+            return None;
+        }
+        lib.current = new.clone();
+        // Same rows, another note: only the highlight moves.
+        let row = new.and_then(|path| {
+            lib.rows
+                .iter()
+                .position(|r| matches!(&r.kind, RowKind::Note(p) if *p == path))
+        });
+        Some((expanded, row))
+    })
+    .flatten();
+    let Some((expanded, row)) = update else {
+        return;
+    };
+    match chrome() {
+        Some(chrome) if !expanded && chrome.visible.get() && !chrome.stale.get() => {
+            chrome.list.select(row);
+            if let Some(i) = row {
+                chrome.list.reveal(i);
+            }
+        }
+        _ => rebuild_sidebar(),
     }
 }
 
@@ -971,11 +1054,56 @@ pub fn open_note(app: &AppDelegate, path: &Path, select: Option<Utf16Range>) -> 
     true
 }
 
-/// File > New: an untitled note, saved into the library on first save.
+/// File > New. With a library open, the note is created right away as
+/// `Untitled.md` (or `Untitled N.md`) in the folder of the last opened note,
+/// so it is autosaved, watched and listed like any other; without one it
+/// is an untitled document (saved through the save panel).
 pub fn new_note(app: &AppDelegate) {
     if !app.confirm_replace() {
         return;
     }
+    let target = with_lib(|lib| (lib.vault.clone(), lib.last_dir.clone()));
+    if let Some((vault, dir)) = target {
+        let rel_dir = dir
+            .strip_prefix(vault.root())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let dir = vault.root().join(&rel_dir);
+        // `unique_untitled` checks names; `create_note` never overwrites,
+        // so a name taken meanwhile just tries the next one.
+        let mut created = None;
+        for _ in 0..3 {
+            let name = unique_untitled(&dir);
+            let title = strip_note_extension(&name).to_owned();
+            match vault.create_note(&rel_dir, &title) {
+                Ok(path) => {
+                    created = Some(path);
+                    break;
+                }
+                Err(CoreError::AlreadyExists(_)) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "{APP_NAME}: could not create a note in {}: {err}",
+                        dir.display()
+                    );
+                    break;
+                }
+            }
+        }
+        if let Some(path) = created {
+            if let Ok(list) = vault.list() {
+                apply_listing(app, vault.root(), list, None);
+            }
+            open_note(app, &path, None);
+            return;
+        }
+    }
+    new_untitled_note(app);
+}
+
+/// An untitled document (no file until the first save), after
+/// `confirm_replace` has run.
+pub fn new_untitled_note(app: &AppDelegate) {
     app.load(Document::new_untitled());
     if let (Some(editor), Some(window)) = (app.editor(), app.window()) {
         window.makeFirstResponder(Some(&editor.text_view));
@@ -1052,7 +1180,11 @@ fn follow_wiki(app: &AppDelegate, name: &str, current: Option<&Path>) -> bool {
     if let Some(path) = found {
         return open_note(app, &path, None);
     }
-    // Missing: create it next to the linking note (or at the root).
+    // Missing: create it next to the linking note (or at the root). Ask
+    // about unsaved edits first, so Cancel leaves no stray empty note.
+    if !app.confirm_replace() {
+        return true;
+    }
     let created = with_lib(|lib| {
         let name = strip_note_extension(name.trim())
             .trim_matches('/')
@@ -1068,9 +1200,9 @@ fn follow_wiki(app: &AppDelegate, name: &str, current: Option<&Path>) -> bool {
                 (near, name.clone())
             }
         };
-        let make = std::fs::create_dir_all(lib.vault.root().join(&dir_part))
-            .map_err(|e| CoreError::io(&dir_part, e))
-            .and_then(|()| lib.vault.create_note(&dir_part, &title));
+        // Validates `dir_part` (no `..`, inside the vault) before creating
+        // any folder.
+        let make = lib.vault.create_note_creating_dirs(&dir_part, &title);
         (make, Arc::clone(&lib.worker), lib.vault.clone())
     });
     let Some((result, worker, vault)) = created else {
@@ -1085,7 +1217,7 @@ fn follow_wiki(app: &AppDelegate, name: &str, current: Option<&Path>) -> bool {
             });
             // Show it in the sidebar now instead of waiting for the watcher.
             if let Ok(list) = vault.list() {
-                apply_listing(app, vault.root(), list);
+                apply_listing(app, vault.root(), list, None);
             }
             open_note(app, &path, None)
         }
@@ -1234,6 +1366,18 @@ mod tests {
         assert_eq!(hit, Some("Plan"));
         assert!(resolve_wiki(&entries, "nothing", None).is_none());
         assert!(resolve_wiki(&entries, "  ", None).is_none());
+    }
+
+    #[test]
+    fn wiki_resolution_ignores_unicode_normalization() {
+        let entries = vec![
+            entry("/v", "Caf\u{e9}.md"),
+            entry("/v", "R\u{e9}sum\u{e9}/Plan.md"),
+        ];
+        let hit = resolve_wiki(&entries, "cafe\u{301}", None).map(|e| e.title.as_str());
+        assert_eq!(hit, Some("Caf\u{e9}"));
+        let hit = resolve_wiki(&entries, "Re\u{301}sume\u{301}/plan", None);
+        assert!(hit.is_some());
     }
 
     #[test]

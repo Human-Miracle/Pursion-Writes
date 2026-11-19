@@ -71,6 +71,10 @@ Editing loop (main thread; `crates/pursion-writes/src/delegate.rs`):
    spans, code blocks and URLs are marked by the styler's restyle with a
    `PursionSkipPartsOfSpeech` storage attribute and skipped.
 
+Stats (⌥⌘I, `stats.rs`): a trailing debounce (0.15 s after the last edit
+or selection change); a document over 64 KB is counted on a background
+thread from a `String` snapshot and results are applied in request order.
+
 Preview (⌘R): `pursion_style::to_html(text)` -> fragment wrapped in a page
 with the preview CSS -> `WKWebView` (the only web view in the app).
 
@@ -84,7 +88,18 @@ shows in the editor. A font-size change (`set_font_size`) calls
 `overlay::reset(false)` after the restyle (new line height: repaint and
 re-centre).
 
-Library: `Vault::list()` -> sidebar (`NSOutlineView` built from `rel_path`).
+Library: `Vault::list()` -> sidebar (a `RowList` built from `rel_path`; it
+draws only the rows in the dirty rect). Watcher re-listings are numbered and
+an older one landing late is dropped; the sidebar is rebuilt only when notes
+are added, removed or renamed (a save only changes a modified time, which
+just re-indexes), not while it is hidden (marked stale, rebuilt on show),
+and a note switch only moves the highlight. Row titles are styled once per
+name. New (⌘N) with a library open creates `Untitled.md` (`Untitled N.md`)
+in the last note's folder and opens it, so it is autosaved like any note.
+Replacing the library drops the old index worker on a background thread
+(its `Drop` joins after draining). Wiki links and search compare names
+NFC-normalized (`pursion_search::links::fold_name`), so NFD file names
+match.
 Quick switcher (⌘O): `FuzzyMatcher::match_list(query, rel_paths)` on the
 main thread (fast enough for thousands of paths). Full-text search (⌘⇧F):
 `IndexWorker` request with reply callback.

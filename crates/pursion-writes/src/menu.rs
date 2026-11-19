@@ -10,8 +10,11 @@ use objc2_foundation::NSString;
 
 use crate::APP_NAME;
 
-/// `NSTextFinderAction::ShowFindInterface`, sent as the item's tag.
+/// `NSTextFinderAction` values, sent as the find items' tags.
 const FIND_SHOW_INTERFACE_TAG: isize = 1;
+const FIND_NEXT_TAG: isize = 2;
+const FIND_PREVIOUS_TAG: isize = 3;
+const FIND_SET_SEARCH_STRING_TAG: isize = 7;
 
 fn item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str) -> Retained<NSMenuItem> {
     // SAFETY: `action` is a standard AppKit responder selector; with a nil
@@ -101,8 +104,32 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         ],
     );
 
-    let find = item(mtm, "Find…", sel!(performFindPanelAction:), "f");
-    find.setTag(FIND_SHOW_INTERFACE_TAG);
+    // Edit > Find: the text view's find bar drives all four through
+    // `performFindPanelAction:` and the item's tag.
+    let find_item = |title: &str, key: &str, shift: bool, tag: isize| {
+        let i = if shift {
+            item_with_modifiers(mtm, title, sel!(performFindPanelAction:), key, cmd_shift)
+        } else {
+            item(mtm, title, sel!(performFindPanelAction:), key)
+        };
+        i.setTag(tag);
+        i
+    };
+    let (find, _) = submenu(
+        mtm,
+        "Find",
+        &[
+            find_item("Find…", "f", false, FIND_SHOW_INTERFACE_TAG),
+            find_item("Find Next", "g", false, FIND_NEXT_TAG),
+            find_item("Find Previous", "g", true, FIND_PREVIOUS_TAG),
+            find_item(
+                "Use Selection for Find",
+                "e",
+                false,
+                FIND_SET_SEARCH_STRING_TAG,
+            ),
+        ],
+    );
     let (edit_item, _) = submenu(
         mtm,
         "Edit",

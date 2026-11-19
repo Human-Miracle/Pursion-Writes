@@ -11,6 +11,7 @@ rust-version.workspace = true
 pursion-core.workspace = true
 nucleo-matcher.workspace = true
 unicode-segmentation.workspace = true
+unicode-normalization.workspace = true
 
 [lints]
 workspace = true

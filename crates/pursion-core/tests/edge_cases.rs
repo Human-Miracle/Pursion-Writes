@@ -446,7 +446,6 @@ fn rename_refuses_paths_outside_the_vault() {
 }
 
 #[test]
-#[ignore = "BUG: Vault::rename_note uses a lexical starts_with check, so a path like <root>/../outside.md passes and the file is renamed outside the vault"]
 fn rename_refuses_dotdot_escape_from_vault() {
     let (_dir, base) = canon_tmp();
     let vault_dir = base.join("vault");
