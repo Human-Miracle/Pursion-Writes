@@ -66,7 +66,8 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
             item(
                 mtm,
                 &format!("About {APP_NAME}"),
-                sel!(orderFrontStandardAboutPanel:),
+                // Implemented by `AppDelegate` (adds the font credit).
+                sel!(showAboutPanel:),
                 "",
             ),
             sep(),

@@ -32,6 +32,9 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<!-- Relative to Contents/Resources; must match FONT_DIR_NAME in fonts.rs. -->
+	<key>ATSApplicationFontsPath</key>
+	<string>fonts</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
