@@ -441,6 +441,7 @@ dependencies = [
  "pursion-core",
  "pursion-search",
  "pursion-style",
+ "tempfile",
 ]
 
 [[package]]

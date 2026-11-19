@@ -16,10 +16,10 @@ use objc2::{
     define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSClipView, NSColor, NSControl,
-    NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle, NSPanel,
-    NSParagraphStyleAttributeName, NSResponder, NSStringDrawing, NSTextField, NSTextFieldDelegate,
+    NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath,
+    NSClipView, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
+    NSPanel, NSParagraphStyleAttributeName, NSResponder, NSTextField, NSTextFieldDelegate,
     NSTextView, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -332,8 +332,10 @@ impl RowList {
                 let block = ph + sh + gap;
                 let ty = y + (h - block) / 2.0;
                 let width = (right - text_x).max(0.0);
-                row.primary
-                    .drawInRect(NSRect::new(NSPoint::new(text_x, ty), NSSize::new(width, ph)));
+                row.primary.drawInRect(NSRect::new(
+                    NSPoint::new(text_x, ty),
+                    NSSize::new(width, ph),
+                ));
                 if let Some(second) = &row.secondary {
                     second.drawInRect(NSRect::new(
                         NSPoint::new(text_x, ty + ph + gap),
@@ -398,6 +400,9 @@ pub enum BoxKind {
 }
 
 pub struct BoxIvars {
+    /// Opaque colour under a translucent `fill` (so the look does not
+    /// depend on what is behind the view).
+    base: Retained<NSColor>,
     fill: Retained<NSColor>,
     stroke: Retained<NSColor>,
     kind: BoxKind,
@@ -433,6 +438,8 @@ define_class!(
                     path.stroke();
                 }
                 BoxKind::RightEdge => {
+                    iv.base.setFill();
+                    NSBezierPath::fillRect(bounds);
                     iv.fill.setFill();
                     NSBezierPath::fillRect(bounds);
                     iv.stroke.setFill();
@@ -451,10 +458,16 @@ impl BoxView {
         mtm: MainThreadMarker,
         frame: NSRect,
         kind: BoxKind,
+        base: Retained<NSColor>,
         fill: Retained<NSColor>,
         stroke: Retained<NSColor>,
     ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(BoxIvars { fill, stroke, kind });
+        let this = Self::alloc(mtm).set_ivars(BoxIvars {
+            base,
+            fill,
+            stroke,
+            kind,
+        });
         // SAFETY: `-[NSView initWithFrame:]` is the designated initialiser.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -549,22 +562,27 @@ define_class!(
         #[unsafe(method(control:textView:doCommandBySelector:))]
         fn do_command(&self, _control: &NSControl, _text_view: &NSTextView, command: Sel) -> bool {
             let key = if command == sel!(moveUp:) {
-                Key::Up
+                Some(Key::Up)
             } else if command == sel!(moveDown:) {
-                Key::Down
+                Some(Key::Down)
             } else if command == sel!(pageUp:) || command == sel!(scrollPageUp:) {
-                Key::PageUp
+                Some(Key::PageUp)
             } else if command == sel!(pageDown:) || command == sel!(scrollPageDown:) {
-                Key::PageDown
+                Some(Key::PageDown)
             } else if command == sel!(insertNewline:) {
-                Key::Return
+                Some(Key::Return)
             } else if command == sel!(cancelOperation:) {
-                Key::Escape
+                Some(Key::Escape)
             } else {
-                return false;
+                None
             };
-            (self.ivars().on_key)(key);
-            true
+            match key {
+                Some(key) => {
+                    (self.ivars().on_key)(key);
+                    true
+                }
+                None => false,
+            }
         }
     }
 
@@ -650,6 +668,7 @@ impl Palette {
             frame,
             BoxKind::Rounded(PANEL_RADIUS),
             colors.background.clone(),
+            colors.background.clone(),
             stroke,
         );
         panel.setContentView(Some(&background));
@@ -685,7 +704,9 @@ impl Palette {
         background.addSubview(&list);
 
         let delegate = PaletteDelegate::new(mtm, handlers);
-        field.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        // SAFETY: the delegate is kept alive by the palette for as long as
+        // the field exists.
+        unsafe { field.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
         panel.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
         let palette = Self {
@@ -770,7 +791,11 @@ impl Palette {
     /// positions the field above the list.
     fn relayout(&self) {
         let list_height = self.list.visible_rows() as f64 * self.row_height;
-        let padding = if list_height > 0.0 { LIST_PAD * 2.0 } else { 0.0 };
+        let padding = if list_height > 0.0 {
+            LIST_PAD * 2.0
+        } else {
+            0.0
+        };
         let height = FIELD_HEIGHT + list_height + padding;
         let frame = self.panel.frame();
         let top = frame.origin.y + frame.size.height;

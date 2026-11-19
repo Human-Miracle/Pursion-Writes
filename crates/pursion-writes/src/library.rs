@@ -17,7 +17,7 @@
 //! responder chain to the app delegate.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,19 +27,20 @@ use std::time::Duration;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAnimationContext, NSAutoresizingMaskOptions, NSButton, NSModalResponseOK, NSOpenPanel,
-    NSScrollView, NSScrollerStyle, NSTextField, NSView, NSWindow,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSAutoresizingMaskOptions, NSButton,
+    NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSScrollView,
+    NSScrollerStyle, NSTextField, NSView, NSWindow,
 };
-use objc2_foundation::{
-    NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString, NSURL,
+use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
+use pursion_core::{
+    CoreError, Document, RecursiveMode, Utf16Range, Vault, VaultEntry, VaultWatcher,
 };
-use pursion_core::{CoreError, Document, RecursiveMode, Utf16Range, Vault, VaultEntry, VaultWatcher};
 use pursion_search::links::parse_links;
 use pursion_search::{IndexRequest, IndexWorker, Link, LinkTarget};
 
-use crate::delegate::{with_app, AppDelegate, Prompt};
+use crate::delegate::{with_app, AppDelegate};
 use crate::palette::{
     runs, styled, BoxKind, BoxView, Faces, FlippedClipView, PaletteColors, Row, RowList, RowStyle,
 };
@@ -93,7 +94,11 @@ pub fn build_rows(entries: &[VaultEntry], expanded: &HashSet<PathBuf>) -> Vec<Tr
     }
     let mut dirs: HashMap<PathBuf, Dir> = HashMap::new();
     for entry in entries {
-        let parent = entry.rel_path.parent().unwrap_or(Path::new("")).to_path_buf();
+        let parent = entry
+            .rel_path
+            .parent()
+            .unwrap_or(Path::new(""))
+            .to_path_buf();
         dirs.entry(parent.clone()).or_default().notes.push(entry);
         // Register every ancestor folder in its parent.
         let mut dir = parent;
@@ -164,7 +169,9 @@ pub fn resolve_wiki<'a>(
     name: &str,
     near: Option<&Path>,
 ) -> Option<&'a VaultEntry> {
-    let wanted = strip_note_extension(name.trim()).trim_matches('/').to_lowercase();
+    let wanted = strip_note_extension(name.trim())
+        .trim_matches('/')
+        .to_lowercase();
     if wanted.is_empty() {
         return None;
     }
@@ -339,6 +346,81 @@ pub fn controller(mtm: MainThreadMarker) -> Retained<Controller> {
     })
 }
 
+// ----- Menu items ----------------------------------------------------------------------
+
+/// A menu item that targets the library [`Controller`] directly.
+fn menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: objc2::runtime::Sel,
+    key: &str,
+    modifiers: NSEventModifierFlags,
+) -> Retained<NSMenuItem> {
+    // SAFETY: `action` is implemented by `Controller`, the item's target.
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            Some(action),
+            &NSString::from_str(key),
+        )
+    };
+    item.setKeyEquivalentModifierMask(modifiers);
+    // SAFETY: the target is a live object that outlives the menu (the
+    // controller is kept in a thread-local for the process lifetime).
+    unsafe { item.setTarget(Some(&*controller(mtm))) };
+    item
+}
+
+/// File > New (⌘N).
+pub fn new_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    menu_item(
+        mtm,
+        "New",
+        sel!(newNote:),
+        "n",
+        NSEventModifierFlags::Command,
+    )
+}
+
+/// File > Open Folder as Library… (⌥⌘O).
+pub fn open_library_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    menu_item(
+        mtm,
+        "Open Folder as Library…",
+        sel!(openLibrary:),
+        "o",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+    )
+}
+
+/// The "Go" menu: Quick Open (⌘O), Search in Library (⌘⇧F), Toggle Library
+/// Sidebar (⌘⇧L). Returns the top-level menu-bar item.
+pub fn go_menu(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    let cmd = NSEventModifierFlags::Command;
+    let cmd_shift = cmd | NSEventModifierFlags::Shift;
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Go"));
+    menu.addItem(&menu_item(mtm, "Quick Open…", sel!(quickOpen:), "o", cmd));
+    menu.addItem(&menu_item(
+        mtm,
+        "Search in Library…",
+        sel!(searchLibrary:),
+        "f",
+        cmd_shift,
+    ));
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&menu_item(
+        mtm,
+        "Toggle Library Sidebar",
+        sel!(toggleSidebar:),
+        "l",
+        cmd_shift,
+    ));
+    let top = NSMenuItem::new(mtm);
+    top.setSubmenu(Some(&menu));
+    top
+}
+
 // ----- Window chrome --------------------------------------------------------------------
 
 struct Chrome {
@@ -359,7 +441,10 @@ impl Chrome {
         let shown = if visible { 0.0 } else { -width };
         let editor_x = if visible { width } else { 0.0 };
         (
-            NSRect::new(NSPoint::new(shown, 0.0), NSSize::new(width, bounds.size.height)),
+            NSRect::new(
+                NSPoint::new(shown, 0.0),
+                NSSize::new(width, bounds.size.height),
+            ),
             NSRect::new(
                 NSPoint::new(editor_x, 0.0),
                 NSSize::new(bounds.size.width - editor_x, bounds.size.height),
@@ -386,7 +471,12 @@ impl Chrome {
 
 /// Replaces the window's content view (the editor's scroll view) with a
 /// container holding the sidebar (hidden for now) and the editor.
-pub fn install_chrome(mtm: MainThreadMarker, window: &NSWindow, editor: &NSScrollView, theme: &Theme) {
+pub fn install_chrome(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    editor: &NSScrollView,
+    theme: &Theme,
+) {
     let colors = PaletteColors {
         background: theme.background.clone(),
         text: theme.text.clone(),
@@ -408,7 +498,8 @@ pub fn install_chrome(mtm: MainThreadMarker, window: &NSWindow, editor: &NSScrol
         mtm,
         sidebar_frame,
         BoxKind::RightEdge,
-        colors.line.colorWithAlphaComponent(0.10),
+        colors.background.clone(),
+        colors.line.colorWithAlphaComponent(0.12),
         colors.line.colorWithAlphaComponent(0.45),
     );
     sidebar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
@@ -426,12 +517,16 @@ pub fn install_chrome(mtm: MainThreadMarker, window: &NSWindow, editor: &NSScrol
     title.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
     sidebar.addSubview(&title);
 
-    let plus = NSButton::buttonWithTitle_target_action(
-        &NSString::from_str("+"),
-        Some(&*controller),
-        Some(sel!(newNote:)),
-        mtm,
-    );
+    // SAFETY: `newNote:` is implemented by `Controller`, which lives for
+    // the whole process.
+    let plus = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("+"),
+            Some(&*controller),
+            Some(sel!(newNote:)),
+            mtm,
+        )
+    };
     plus.setBordered(false);
     plus.setToolTip(Some(&NSString::from_str("New Note (⌘N)")));
     plus.setFrame(NSRect::new(
@@ -502,7 +597,9 @@ fn defaults_set_bool(key: &str, value: bool) {
 fn defaults_bool(key: &str) -> Option<bool> {
     let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
     let key = NSString::from_str(key);
-    defaults.objectForKey(&key).map(|_| defaults.boolForKey(&key))
+    defaults
+        .objectForKey(&key)
+        .map(|_| defaults.boolForKey(&key))
 }
 
 fn defaults_string(key: &str) -> Option<String> {
@@ -581,7 +678,13 @@ fn rebuild_sidebar() {
         view_rows.push(Row {
             indent: 0.0,
             glyph: None,
-            primary: styled("No notes yet. ⌘N starts one.", &chrome.faces, &colors.dim, &colors.dim, &[]),
+            primary: styled(
+                "No notes yet. ⌘N starts one.",
+                &chrome.faces,
+                &colors.dim,
+                &colors.dim,
+                &[],
+            ),
             secondary: None,
         });
     }
@@ -622,8 +725,10 @@ pub fn open_library_dialog(app: &AppDelegate) {
     panel.setCanChooseFiles(false);
     panel.setCanCreateDirectories(true);
     panel.setAllowsMultipleSelection(false);
-    panel.setMessage(&NSString::from_str("Choose a folder of notes to open as a library."));
-    panel.setPrompt(&NSString::from_str("Open Library"));
+    panel.setMessage(Some(&NSString::from_str(
+        "Choose a folder of notes to open as a library.",
+    )));
+    panel.setPrompt(Some(&NSString::from_str("Open Library")));
     let path = app.run_modal(|| {
         (panel.runModal() == NSModalResponseOK)
             .then(|| panel.URLs().firstObject().and_then(|url| url.path()))
@@ -872,6 +977,15 @@ pub fn new_note(app: &AppDelegate) {
     }
 }
 
+/// True when a library is open; otherwise offers to pick one (the panels
+/// and the sidebar need it) and reports whether that produced one.
+pub fn require_library(app: &AppDelegate) -> bool {
+    if library_root().is_none() {
+        open_library_dialog(app);
+    }
+    library_root().is_some()
+}
+
 /// ⌘⇧L. Without a library it offers to pick one.
 pub fn toggle_sidebar(app: &AppDelegate) {
     if library_root().is_none() {
@@ -928,14 +1042,16 @@ fn follow_link_at(app: &AppDelegate, index: usize) -> bool {
 
 /// Opens the note `[[name]]` refers to, creating it when missing.
 fn follow_wiki(app: &AppDelegate, name: &str, current: Option<&Path>) -> bool {
-    let found = with_lib(|lib| resolve_wiki(&lib.entries, name, current).map(|e| e.path.clone()))
-        .flatten();
+    let found =
+        with_lib(|lib| resolve_wiki(&lib.entries, name, current).map(|e| e.path.clone())).flatten();
     if let Some(path) = found {
         return open_note(app, &path, None);
     }
     // Missing: create it next to the linking note (or at the root).
     let created = with_lib(|lib| {
-        let name = strip_note_extension(name.trim()).trim_matches('/').to_owned();
+        let name = strip_note_extension(name.trim())
+            .trim_matches('/')
+            .to_owned();
         let (dir_part, title) = match name.rsplit_once('/') {
             Some((dir, title)) => (PathBuf::from(dir), title.to_owned()),
             None => {
@@ -1014,22 +1130,6 @@ pub fn schedule_from_env() {
     crate::library_selftest::schedule_from_env();
 }
 
-/// Current sidebar row count, for self-checks.
-pub fn sidebar_row_count() -> usize {
-    chrome().map_or(0, |c| c.list.row_count())
-}
-
-/// A synchronous re-listing, for self-checks.
-pub fn sync_now(app: &AppDelegate) {
-    let Some((root, vault)) = with_lib(|lib| (lib.vault.root().to_path_buf(), lib.vault.clone()))
-    else {
-        return;
-    };
-    if let Ok(list) = vault.list() {
-        apply_listing(app, &root, list);
-    }
-}
-
 /// Clicks sidebar row `index`, for self-checks.
 pub fn click_row_for_selftest(app: &AppDelegate, index: usize) {
     sidebar_click(app, index);
@@ -1040,23 +1140,20 @@ pub fn sidebar_rows_for_selftest() -> Vec<(usize, String, bool)> {
     with_lib(|lib| {
         lib.rows
             .iter()
-            .map(|r| (r.depth, r.name.clone(), matches!(r.kind, RowKind::Folder(_))))
+            .map(|r| {
+                (
+                    r.depth,
+                    r.name.clone(),
+                    matches!(r.kind, RowKind::Folder(_)),
+                )
+            })
             .collect()
     })
     .unwrap_or_default()
 }
 
-/// The URL of the library folder, for self-checks.
-#[allow(dead_code)]
-pub fn library_url() -> Option<Retained<NSURL>> {
-    library_root().map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy())))
-}
-
-/// Silences "unused" for items only the harness reaches.
-#[allow(dead_code)]
-fn _keep(_: Prompt, _: BTreeMap<u8, u8>) {}
-
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1075,10 +1172,16 @@ mod tests {
     }
 
     fn sample() -> Vec<VaultEntry> {
-        ["Zeta.md", "alpha.md", "Projects/Plan.md", "Projects/old/Archive.md", "Journal/2024.md"]
-            .iter()
-            .map(|r| entry("/lib", r))
-            .collect()
+        [
+            "Zeta.md",
+            "alpha.md",
+            "Projects/Plan.md",
+            "Projects/old/Archive.md",
+            "Journal/2024.md",
+        ]
+        .iter()
+        .map(|r| entry("/lib", r))
+        .collect()
     }
 
     #[test]
@@ -1189,7 +1292,10 @@ mod tests {
         let c = entry("/lib", "c.md");
         let new = vec![a2, c];
         let (changed, removed) = diff_entries(&old, &new);
-        assert_eq!(changed, [PathBuf::from("/lib/a.md"), PathBuf::from("/lib/c.md")]);
+        assert_eq!(
+            changed,
+            [PathBuf::from("/lib/a.md"), PathBuf::from("/lib/c.md")]
+        );
         assert_eq!(removed, [PathBuf::from("/lib/b.md")]);
         let (changed, removed) = diff_entries(&old, &old);
         assert!(changed.is_empty() && removed.is_empty());

@@ -19,8 +19,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSColor, NSResponder, NSText, NSTextInputClient, NSTextInsertionIndicator, NSTextStorage,
-    NSTextView, NSView,
+    NSColor, NSEvent, NSEventModifierFlags, NSResponder, NSText, NSTextInputClient,
+    NSTextInsertionIndicator, NSTextStorage, NSTextView, NSView,
 };
 use objc2_foundation::{NSObject, NSRange, NSRect};
 
@@ -40,6 +40,23 @@ define_class!(
     pub struct PursionTextView;
 
     impl PursionTextView {
+        // SAFETY: matches `-mouseDown:(NSEvent *)`. A ⌘-click on a link
+        // follows it instead of moving the caret; everything else goes to super.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if event.modifierFlags().contains(NSEventModifierFlags::Command) {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                let index = self.characterIndexForInsertionAtPoint(point);
+                if crate::library::command_click(index) {
+                    return;
+                }
+            }
+            // SAFETY: forwards the same selector and argument type to super.
+            unsafe {
+                let _: () = msg_send![super(self), mouseDown: event];
+            }
+        }
+
         // SAFETY: matches `-drawInsertionPointInRect:(NSRect)
         // color:(NSColor *)turnedOn:(BOOL)`; `bool` is bridged to BOOL.
         #[unsafe(method(drawInsertionPointInRect:color:turnedOn:))]

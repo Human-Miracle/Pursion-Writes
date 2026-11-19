@@ -17,7 +17,15 @@ mod fonts;
 #[cfg(target_os = "macos")]
 mod layout;
 #[cfg(target_os = "macos")]
+mod library;
+#[cfg(target_os = "macos")]
+mod library_selftest;
+#[cfg(target_os = "macos")]
 mod menu;
+#[cfg(target_os = "macos")]
+mod palette;
+#[cfg(target_os = "macos")]
+mod search_panel;
 #[cfg(target_os = "macos")]
 mod selftest;
 #[cfg(target_os = "macos")]
@@ -26,6 +34,8 @@ mod session;
 mod snapshot;
 #[cfg(target_os = "macos")]
 mod styling;
+#[cfg(target_os = "macos")]
+mod switcher;
 #[cfg(target_os = "macos")]
 mod text_view;
 #[cfg(target_os = "macos")]
