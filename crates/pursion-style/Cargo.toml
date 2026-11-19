@@ -1,0 +1,16 @@
+[package]
+name = "pursion-style"
+description = "Incremental Markdown highlighting, focus-mode ranges and HTML rendering for Pursion Writes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pursion-core.workspace = true
+unicode-segmentation.workspace = true
+pulldown-cmark.workspace = true
+
+[lints]
+workspace = true

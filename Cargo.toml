@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pursion-core",
+    "crates/pursion-style",
+    "crates/pursion-search",
+    "crates/pursion-writes",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+rust-version = "1.85"
+
+[workspace.dependencies]
+# Internal crates
+pursion-core = { path = "crates/pursion-core" }
+pursion-style = { path = "crates/pursion-style" }
+pursion-search = { path = "crates/pursion-search" }
+
+# Pure-Rust dependencies (versions verified on crates.io, 2026-11)
+thiserror = "2.0.21"
+notify = "8.2.2"
+unicode-segmentation = "1.13.3"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+nucleo-matcher = "0.3.1"
+tempfile = "3.27.0"
+
+# macOS / Objective-C bindings (app crate only)
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+objc2-natural-language = "0.3.2"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

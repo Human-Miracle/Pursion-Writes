@@ -1,0 +1,91 @@
+# Pursion Writes
+
+A native macOS Markdown writing app in Rust, modeled on iA Writer's UI and
+behaviour but with its own name and branding (never show iA logos or the iA
+name in the UI; the only iA mention is the font credit in About/licenses).
+
+- App name: **Pursion Writes** · bundle id `com.pursion.writes` · minimum macOS 13
+- Stack: Rust + `objc2` crates driving AppKit directly. Editor = `NSTextView`
+  (TextKit 2 where feasible). No Swift, no web views except the HTML preview.
+- Design: typography is the UI. One font family (iA Writer Quattro/Duo/Mono,
+  SIL OFL, bundled with `OFL.txt`), ~64-character measure, generous line
+  height, Markdown syntax visible but greyed, `#` marks hanging in the left
+  margin, all text one size, blue caret as the only accent. Tokens live in
+  `docs/ARCHITECTURE.md`; use them, don't invent new colours.
+
+## Workspace layout
+
+| Crate | Owns | May use `unsafe` / AppKit |
+|---|---|---|
+| `crates/pursion-core` | `Utf16Range` + offset helpers, `Document`, `atomic_write`, `Autosaver`, `Vault`, `VaultWatcher` | **No** |
+| `crates/pursion-style` | `Highlighter` -> `StyleSpan`s, `focus_range`, `PosSpan` types, `to_html` | **No** |
+| `crates/pursion-search` | `FuzzyMatcher`, `SearchIndex`, `LinkGraph`, `IndexWorker` thread | **No** |
+| `crates/pursion-writes` | the app binary: AppKit UI, NLTagger, bundling | **Yes — the only one** |
+
+Dependency direction: `writes -> {style, search} -> core`. Pure crates never
+depend on `objc2*`. `unsafe_code = "deny"` is set workspace-wide and the app
+crate opts out in its own `[lints]`. If a pure crate needs a platform
+service, define a plain-Rust type/trait there and implement it in the app.
+
+## Offset convention (important)
+
+- Text is stored as UTF-8 `String`.
+- **Every range that crosses into the app crate is a `pursion_core::Utf16Range`
+  in UTF-16 code units** — it maps 1:1 to `NSRange`. Style spans, focus
+  ranges, POS spans, search hits, fuzzy-match positions and edits from
+  `NSTextStorage` all use it.
+- Byte offsets are allowed only *inside* pure crates. Convert with
+  `pursion_core::text::{utf16_to_byte, byte_to_utf16, utf16_range_to_bytes,
+  byte_range_to_utf16, Utf16Cursor}`; never hand-roll conversions.
+- Edits are `TextEdit { old: Utf16Range, new_len }`, relative to the text
+  before the edit (= `NSTextStorage` `editedRange`/`changeInLength`).
+
+## Conventions
+
+- Edition 2021, shared versions in root `[workspace.dependencies]`; add a dep
+  there first, then `dep.workspace = true` in the crate.
+- Errors: each pure crate has one `thiserror` enum (`CoreError`, …) and a
+  `Result<T>` alias. Return errors; don't log-and-continue in libraries.
+- **No `unwrap`/`expect`/`panic!` in library code** (clippy warns). Tests may
+  unwrap (`#![cfg_attr(test, allow(...))]` is set in each `lib.rs`). In the
+  app crate, `expect` is acceptable only for programmer errors at startup
+  (e.g. class registration), with a message.
+- `todo!()` bodies mark unimplemented contracts; replace them, keep the
+  signature and doc comment unless you also update every caller.
+- Every `unsafe` block in the app crate gets a `// SAFETY:` comment.
+- AppKit objects are touched on the main thread only (`MainThreadMarker`).
+  Background work (watching, indexing, POS tagging) sends results back via
+  the GCD main queue (`dispatch2`). Background results carry the
+  `Document::generation()` they were computed from; drop stale ones.
+- Pure crates require unit tests for every public function with real logic.
+  Use `tempfile` for filesystem tests. Keep tests fast and hermetic.
+- Keep it lean: no speculative traits/generics; one concrete type until a
+  second implementation exists.
+- Format with `cargo fmt`; keep `cargo clippy --workspace --all-targets` clean.
+
+## Build & test
+
+Rust is installed via rustup but is not on PATH by default:
+
+```sh
+source "$HOME/.cargo/env"
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo fmt --all
+cargo run -p pursion-writes          # the app (bundle packaging comes later)
+```
+
+## Commits
+
+- Subject: `<scope>: <imperative summary>` (≤ 72 chars), scope is `core`,
+  `style`, `search`, `app`, `docs`, `build` or `workspace`.
+  e.g. `style: hang heading markers in left margin`.
+- Body (optional): why, not what. Wrap at 72.
+- End with the trailer the session tells you to use, e.g.
+  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Never commit with a failing build, tests or clippy errors.
+
+## Docs
+
+- `docs/ARCHITECTURE.md` — data flow, threading model, design tokens.
