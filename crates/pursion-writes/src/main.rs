@@ -19,6 +19,8 @@ mod layout;
 #[cfg(target_os = "macos")]
 mod menu;
 #[cfg(target_os = "macos")]
+mod overlay;
+#[cfg(target_os = "macos")]
 mod selftest;
 #[cfg(target_os = "macos")]
 mod session;
