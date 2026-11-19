@@ -442,6 +442,7 @@ dependencies = [
  "notify",
  "tempfile",
  "thiserror",
+ "unicode-normalization",
  "xattr",
 ]
 

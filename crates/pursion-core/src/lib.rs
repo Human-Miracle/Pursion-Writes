@@ -23,5 +23,5 @@ pub use document::{conflict_copy_path, DiskState, Document, ExternalChange};
 pub use error::{CoreError, Result};
 pub use save::atomic_write;
 pub use text::{TextEdit, Utf16Range};
-pub use vault::{Vault, VaultEntry};
+pub use vault::{validate_name, FolderEntry, Vault, VaultEntry, MAX_NAME_BYTES};
 pub use watch::{RecursiveMode, VaultEvent, VaultWatcher};

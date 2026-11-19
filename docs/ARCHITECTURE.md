@@ -88,7 +88,14 @@ shows in the editor. A font-size change (`set_font_size`) calls
 `overlay::reset(false)` after the restyle (new line height: repaint and
 re-centre).
 
-Library: `Vault::list()` -> sidebar (a `RowList` built from `rel_path`; it
+Vault CRUD (pursion-core, no deletion: the app trashes via NSFileManager):
+`create_note`, `rename_note`, `create_folder`, `rename_folder`, `move_item`
+(notes and folders), `list()` (notes), `list_folders()` (all visible folders,
+including empty ones), `notes_under(dir)` (re-index set). All names pass
+`validate_name` (trim, NFC, no `/` `:` NUL leading `.`, <= 255 bytes) and all
+paths are checked to stay inside the root, lexically and through symlinks.
+
+Library: `Vault::list()` + `list_folders()` -> sidebar (a `RowList` built from `rel_path`; it
 draws only the rows in the dirty rect). Watcher re-listings are numbered and
 an older one landing late is dropped; the sidebar is rebuilt only when notes
 are added, removed or renamed (a save only changes a modified time, which
