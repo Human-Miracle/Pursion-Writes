@@ -96,9 +96,11 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         "File",
         &[
             crate::library::new_item(mtm),
+            crate::library::new_folder_item(mtm),
             item_with_modifiers(mtm, "Open…", sel!(openFile:), "o", cmd_shift),
             crate::library::open_library_item(mtm),
             sep(),
+            crate::library::rename_item(mtm),
             item(mtm, "Save", sel!(saveFile:), "s"),
             item(mtm, "Close", sel!(performClose:), "w"),
         ],

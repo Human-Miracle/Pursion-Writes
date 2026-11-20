@@ -30,8 +30,8 @@ use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAutoresizingMaskOptions, NSButton,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSScrollView,
-    NSScrollerStyle, NSTextField, NSView, NSWindow,
+    NSEventModifierFlags, NSMenu, NSMenuItem, NSMenuItemValidation, NSModalResponseOK, NSOpenPanel,
+    NSScrollView, NSScrollerStyle, NSTextField, NSView, NSWindow,
 };
 use objc2_foundation::{
     NSAttributedString, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
@@ -336,6 +336,19 @@ define_class!(
     // SAFETY: NSObjectProtocol has no safety requirements.
     unsafe impl NSObjectProtocol for Controller {}
 
+    // SAFETY: `validateMenuItem:` has the documented signature.
+    unsafe impl NSMenuItemValidation for Controller {
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            // File > Rename… needs a file to rename.
+            let enabled = Cell::new(true);
+            if item.action() == Some(sel!(renameNote:)) {
+                with_app(|app| enabled.set(app.document_path().is_some()));
+            }
+            enabled.get()
+        }
+    }
+
     impl Controller {
         // SAFETY: action-method signature `-(void)x:(id)sender`.
         #[unsafe(method(newNote:))]
@@ -534,8 +547,10 @@ pub(crate) struct Chrome {
     pub(crate) scroll: Retained<NSScrollView>,
     pub(crate) plus: Retained<NSButton>,
     title: Retained<NSTextField>,
-    /// A short, non-modal note at the foot of the sidebar (rename errors).
+    /// A short, non-modal note at the foot of the sidebar (rename errors):
+    /// the label and the rounded box around it.
     pub(crate) message: Retained<NSTextField>,
+    pub(crate) message_box: Retained<BoxView>,
     pub(crate) message_seq: Cell<u64>,
     pub(crate) faces: Faces,
     pub(crate) colors: PaletteColors,
@@ -722,18 +737,29 @@ pub fn install_chrome(
     scroll.setDocumentView(Some(&list));
     sidebar.addSubview(&scroll);
 
+    // A small rounded note at the foot of the sidebar (hidden until used).
+    let message_box = BoxView::new(
+        mtm,
+        NSRect::new(
+            NSPoint::new(12.0, 12.0),
+            NSSize::new(SIDEBAR_WIDTH - 25.0, 56.0),
+        ),
+        BoxKind::Rounded(8.0),
+        colors.background.clone(),
+        colors.background.clone(),
+        colors.line.colorWithAlphaComponent(0.7),
+    );
+    message_box.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxYMargin);
+    message_box.setHidden(true);
     let message = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
     message.setFont(Some(&Faces::new(SIDEBAR_FONT_SIZE - 2.0).regular));
     message.setTextColor(Some(&colors.text));
-    message.setDrawsBackground(true);
-    message.setBackgroundColor(Some(&colors.background));
     message.setFrame(NSRect::new(
-        NSPoint::new(16.0, 12.0),
-        NSSize::new(SIDEBAR_WIDTH - 32.0, 48.0),
+        NSPoint::new(10.0, 8.0),
+        NSSize::new(SIDEBAR_WIDTH - 45.0, 40.0),
     ));
-    message.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxYMargin);
-    message.setHidden(true);
-    sidebar.addSubview(&message);
+    message_box.addSubview(&message);
+    sidebar.addSubview(&message_box);
 
     editor.setFrame(NSRect::new(NSPoint::ZERO, frame.size));
     container.addSubview(&sidebar);
@@ -749,6 +775,7 @@ pub fn install_chrome(
         plus,
         title,
         message,
+        message_box,
         message_seq: Cell::new(0),
         faces,
         colors,
@@ -812,7 +839,10 @@ pub(crate) fn rebuild_sidebar() {
     let Some((rows, expanded, current, name, empty)) = with_lib(|lib| {
         lib.rows = build_rows(&lib.entries, &lib.folders, &lib.expanded);
         // The selection, else the open note.
-        let selected = lib.selection.clone().or_else(|| lib.current.clone().map(RowKind::Note));
+        let selected = lib
+            .selection
+            .clone()
+            .or_else(|| lib.current.clone().map(RowKind::Note));
         (
             lib.rows.clone(),
             lib.expanded.clone(),
@@ -900,6 +930,13 @@ pub(crate) fn rebuild_sidebar() {
 /// renames the row inline.
 fn sidebar_click(app: &AppDelegate, index: usize, clicks: isize) {
     let Some(row) = with_lib(|lib| lib.rows.get(index).cloned()).flatten() else {
+        // Empty space: nothing selected, so ⌘N goes to the open note's
+        // folder (the context menu there targets the root).
+        crate::crud::commit_edit(app);
+        with_lib(|lib| lib.selection = None);
+        if let Some(chrome) = chrome() {
+            chrome.list.select(None);
+        }
         return;
     };
     with_lib(|lib| lib.selection = Some(row.kind.clone()));
@@ -1446,6 +1483,7 @@ pub fn restore_on_launch(app: &AppDelegate) {
 pub fn schedule_from_env() {
     crate::switcher::schedule_from_env();
     crate::library_selftest::schedule_from_env();
+    crate::crud_selftest::schedule_from_env();
 }
 
 /// Clicks sidebar row `index`, for self-checks.
@@ -1586,7 +1624,10 @@ mod tests {
     #[test]
     fn unique_names_skip_files_and_folders() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(unique_name(dir.path(), "Untitled Folder", ""), "Untitled Folder");
+        assert_eq!(
+            unique_name(dir.path(), "Untitled Folder", ""),
+            "Untitled Folder"
+        );
         std::fs::create_dir(dir.path().join("Untitled Folder")).unwrap();
         assert_eq!(
             unique_name(dir.path(), "Untitled Folder", ""),

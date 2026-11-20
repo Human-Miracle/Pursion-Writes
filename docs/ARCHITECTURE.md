@@ -101,8 +101,25 @@ an older one landing late is dropped; the sidebar is rebuilt only when notes
 are added, removed or renamed (a save only changes a modified time, which
 just re-indexes), not while it is hidden (marked stale, rebuilt on show),
 and a note switch only moves the highlight. Row titles are styled once per
-name. New (⌘N) with a library open creates `Untitled.md` (`Untitled N.md`)
-in the last note's folder and opens it, so it is autosaved like any note.
+name. Expanded folders and the selected row live in the library state, so
+they survive re-listings.
+
+Sidebar CRUD (`crud.rs`): ⌘N creates `Untitled.md` (`Untitled N.md`) on disk
+in the selected folder (else the open note's), opens it and puts an inline
+title field over its row; ⇧⌘N does the same for "Untitled Folder". Return
+commits, Esc cancels, an invalid or taken name reverts with a note at the
+foot of the sidebar. Field callbacks are deferred to the main queue and
+numbered, so a late end-editing never commits a newer edit. Renames and
+drag-and-drop moves go through `Vault::{rename_note, rename_folder,
+move_item}`; when the open note is the item or inside it, its edits are
+flushed first and `AppDelegate::document_relocated` follows the new path
+(relocate + re-watch + window title), so the watcher never sees a deletion.
+Move to Trash (context menu, ⌘⌫) uses `NSFileManager trashItemAtURL:`; a
+folder holding notes asks first. Trashing the open note saves it, then
+replaces the session with the next note of the same folder (or an empty
+untitled page), so the missing-file path cannot recreate it. Every change
+sends `IndexRequest::Rename` / `Remove` per affected note and re-lists the
+library at once (a numbered listing, so an older watcher one is dropped).
 Replacing the library drops the old index worker on a background thread
 (its `Drop` joins after draining). Wiki links and search compare names
 NFC-normalized (`pursion_search::links::fold_name`), so NFD file names

@@ -158,6 +158,9 @@ pub enum ListKey {
 }
 
 type KeyHandler = Rc<dyn Fn(ListKey, &NSEvent) -> bool>;
+/// `(source row, target row)` -> `Some(highlight)` to accept (see
+/// [`DragHandlers::validate`]).
+type DropValidator = Box<dyn Fn(usize, Option<usize>) -> Option<Option<usize>>>;
 type MenuHandler = Rc<dyn Fn(Option<usize>) -> Option<Retained<NSMenu>>>;
 
 /// Drag and drop of rows inside one list. A row drags as a file URL (so
@@ -169,7 +172,7 @@ pub struct DragHandlers {
     /// Whether row `source` may be dropped over `target` (`None`: empty
     /// space). `Some(highlight)` accepts and names the row to outline
     /// (`None`: the whole list); `None` refuses.
-    pub validate: Box<dyn Fn(usize, Option<usize>) -> Option<Option<usize>>>,
+    pub validate: DropValidator,
     /// Performs the drop; returns whether it happened.
     pub drop: Box<dyn Fn(usize, Option<usize>) -> bool>,
 }
@@ -462,11 +465,6 @@ impl RowList {
         }
     }
 
-    /// The current drop highlight (for self-checks).
-    pub fn drop_target(&self) -> Option<Option<usize>> {
-        self.ivars().drop_target.get()
-    }
-
     /// Shows a drop highlight without a drag (snapshots).
     pub fn set_drop_target(&self, target: Option<Option<usize>>) {
         if self.ivars().drop_target.replace(target) != target {
@@ -506,9 +504,10 @@ impl RowList {
     fn perform_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
         let accepted = self.update_drop(info) != NSDragOperation::None;
         self.set_drop_target(None);
-        let (Some(source), Some(handlers)) =
-            (self.ivars().drag_source.get(), self.ivars().drag.borrow().clone())
-        else {
+        let (Some(source), Some(handlers)) = (
+            self.ivars().drag_source.get(),
+            self.ivars().drag.borrow().clone(),
+        ) else {
             return false;
         };
         if !accepted {
@@ -590,9 +589,12 @@ impl RowList {
     /// Validates a drag over the list and moves the highlight.
     fn update_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
         let iv = self.ivars();
-        let from_self = info
-            .draggingSource()
-            .is_some_and(|s| std::ptr::eq(&*s as *const AnyObject, self as *const Self as *const AnyObject));
+        let from_self = info.draggingSource().is_some_and(|s| {
+            std::ptr::eq(
+                &*s as *const AnyObject,
+                self as *const Self as *const AnyObject,
+            )
+        });
         let (true, Some(source), Some(handlers)) =
             (from_self, iv.drag_source.get(), iv.drag.borrow().clone())
         else {
