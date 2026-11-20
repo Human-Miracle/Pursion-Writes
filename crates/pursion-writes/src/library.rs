@@ -35,16 +35,18 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSAttributedString, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSURL,
 };
 use pursion_core::{
-    CoreError, Document, RecursiveMode, Utf16Range, Vault, VaultEntry, VaultWatcher,
+    CoreError, Document, FolderEntry, RecursiveMode, Utf16Range, Vault, VaultEntry, VaultWatcher,
 };
 use pursion_search::links::{fold_name, parse_links};
 use pursion_search::{IndexRequest, IndexWorker, Link, LinkTarget};
 
 use crate::delegate::{with_app, AppDelegate};
 use crate::palette::{
-    runs, styled, BoxKind, BoxView, Faces, FlippedClipView, PaletteColors, Row, RowList, RowStyle,
+    runs, styled, BoxKind, BoxView, DragHandlers, Faces, FlippedClipView, PaletteColors, Row,
+    RowList, RowStyle,
 };
 use crate::theme::Theme;
 use crate::APP_NAME;
@@ -55,8 +57,8 @@ const DEFAULTS_SIDEBAR: &str = "pursion.sidebarVisible";
 /// Env var that opens a library at launch without remembering it (tests).
 pub const ENV_LIBRARY: &str = "PURSION_LIBRARY";
 
-const SIDEBAR_WIDTH: f64 = 260.0;
-const SIDEBAR_FONT_SIZE: f64 = 14.0;
+pub(crate) const SIDEBAR_WIDTH: f64 = 260.0;
+pub(crate) const SIDEBAR_FONT_SIZE: f64 = 14.0;
 const SIDEBAR_ROW_HEIGHT: f64 = 28.0;
 const SIDEBAR_HEADER_HEIGHT: f64 = 44.0;
 const SLIDE_SECONDS: f64 = 0.2;
@@ -85,16 +87,38 @@ pub struct TreeRow {
     pub depth: usize,
 }
 
-/// Flattens `entries` into the visible sidebar rows: at each level folders
-/// first, then notes, both sorted by name (case-insensitive). A folder's
-/// children are listed only when its relative path is in `expanded`.
-pub fn build_rows(entries: &[VaultEntry], expanded: &HashSet<PathBuf>) -> Vec<TreeRow> {
+/// Flattens `entries` (notes) and `folders` (every folder, so empty ones
+/// show too) into the visible sidebar rows: at each level folders first,
+/// then notes, both sorted by name (case-insensitive). A folder's children
+/// are listed only when its relative path is in `expanded`.
+pub fn build_rows(
+    entries: &[VaultEntry],
+    folders: &[FolderEntry],
+    expanded: &HashSet<PathBuf>,
+) -> Vec<TreeRow> {
     #[derive(Default)]
     struct Dir<'a> {
         folders: BTreeSet<(String, String)>,
         notes: Vec<&'a VaultEntry>,
     }
     let mut dirs: HashMap<PathBuf, Dir> = HashMap::new();
+    // Registers `dir` and every ancestor folder in its parent.
+    fn register(dirs: &mut HashMap<PathBuf, Dir>, mut dir: PathBuf) {
+        while let Some(up) = dir.parent().map(Path::to_path_buf) {
+            let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                break;
+            };
+            let inserted = dirs
+                .entry(up.clone())
+                .or_default()
+                .folders
+                .insert((name.to_lowercase(), name));
+            if !inserted {
+                break; // its ancestors are registered already
+            }
+            dir = up;
+        }
+    }
     for entry in entries {
         let parent = entry
             .rel_path
@@ -102,18 +126,10 @@ pub fn build_rows(entries: &[VaultEntry], expanded: &HashSet<PathBuf>) -> Vec<Tr
             .unwrap_or(Path::new(""))
             .to_path_buf();
         dirs.entry(parent.clone()).or_default().notes.push(entry);
-        // Register every ancestor folder in its parent.
-        let mut dir = parent;
-        while let Some(up) = dir.parent().map(Path::to_path_buf) {
-            let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                break;
-            };
-            dirs.entry(up.clone())
-                .or_default()
-                .folders
-                .insert((name.to_lowercase(), name));
-            dir = up;
-        }
+        register(&mut dirs, parent);
+    }
+    for folder in folders {
+        register(&mut dirs, folder.rel_path.clone());
     }
     fn emit(
         dir: &Path,
@@ -205,13 +221,20 @@ pub fn link_at(text: &str, index: usize) -> Option<Link> {
 
 /// `Untitled.md`, or `Untitled 2.md`, … — the first name not taken in `dir`.
 pub fn unique_untitled(dir: &Path) -> String {
-    let first = "Untitled.md".to_owned();
-    if !dir.join(&first).exists() {
+    unique_name(dir, "Untitled", ".md")
+}
+
+/// `<base><suffix>`, or `<base> 2<suffix>`, … — the first name not taken
+/// in `dir` (by a file or a folder).
+pub fn unique_name(dir: &Path, base: &str, suffix: &str) -> String {
+    let first = format!("{base}{suffix}");
+    let free = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_err();
+    if free(&first) {
         return first;
     }
     (2..)
-        .map(|n| format!("Untitled {n}.md"))
-        .find(|name| !dir.join(name).exists())
+        .map(|n| format!("{base} {n}{suffix}"))
+        .find(|name| free(name))
         .unwrap_or_default()
 }
 
@@ -238,19 +261,28 @@ pub fn diff_entries(old: &[VaultEntry], new: &[VaultEntry]) -> (Vec<PathBuf>, Ve
 
 // ----- State ----------------------------------------------------------------------
 
-struct Library {
-    vault: Vault,
-    entries: Vec<VaultEntry>,
-    expanded: HashSet<PathBuf>,
-    rows: Vec<TreeRow>,
+pub(crate) struct Library {
+    pub(crate) vault: Vault,
+    pub(crate) entries: Vec<VaultEntry>,
+    /// Every visible folder, empty ones included.
+    pub(crate) folders: Vec<FolderEntry>,
+    /// Expanded folders, by path relative to the root.
+    pub(crate) expanded: HashSet<PathBuf>,
+    pub(crate) rows: Vec<TreeRow>,
     /// Canonical path of the open document, if it is a note of this library.
-    current: Option<PathBuf>,
-    /// Folder (absolute) a new note is saved into: the last opened note's.
-    last_dir: PathBuf,
-    worker: Arc<IndexWorker>,
+    pub(crate) current: Option<PathBuf>,
+    /// The highlighted sidebar row (a folder or a note). It follows the open
+    /// note when that changes, and survives re-listings.
+    pub(crate) selection: Option<RowKind>,
+    /// Folder (absolute) a new note goes into when nothing is selected: the
+    /// last opened note's.
+    pub(crate) last_dir: PathBuf,
+    pub(crate) worker: Arc<IndexWorker>,
     _watcher: Option<VaultWatcher>,
-    /// Number of the newest watcher listing applied (older ones that land
-    /// late are dropped).
+    /// Numbers listings (watcher and main-thread ones share it).
+    seq: Arc<AtomicU64>,
+    /// Number of the newest listing applied (older ones that land late are
+    /// dropped).
     listing_seq: u64,
 }
 
@@ -262,14 +294,14 @@ thread_local! {
 }
 
 /// Runs `f` on the library state, if a library is open and not busy.
-fn with_lib<R>(f: impl FnOnce(&mut Library) -> R) -> Option<R> {
+pub(crate) fn with_lib<R>(f: impl FnOnce(&mut Library) -> R) -> Option<R> {
     LIB.with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;
         guard.as_mut().map(f)
     })
 }
 
-fn chrome() -> Option<Rc<Chrome>> {
+pub(crate) fn chrome() -> Option<Rc<Chrome>> {
     CHROME.with(|c| c.borrow().clone())
 }
 
@@ -334,6 +366,51 @@ define_class!(
         fn toggle_sidebar_action(&self, _sender: Option<&AnyObject>) {
             with_app(toggle_sidebar);
         }
+
+        // SAFETY: action-method signature, as above (File > New Folder).
+        #[unsafe(method(newFolder:))]
+        fn new_folder_action(&self, _sender: Option<&AnyObject>) {
+            with_app(crate::crud::new_folder);
+        }
+
+        // SAFETY: action-method signature, as above (File > Rename…).
+        #[unsafe(method(renameNote:))]
+        fn rename_note_action(&self, _sender: Option<&AnyObject>) {
+            with_app(crate::crud::rename_open_note);
+        }
+
+        // SAFETY: action-method signature, as above (the sidebar's "+").
+        #[unsafe(method(showNewMenu:))]
+        fn show_new_menu_action(&self, _sender: Option<&AnyObject>) {
+            crate::crud::show_new_menu(self.mtm());
+        }
+
+        // SAFETY: action-method signatures, as above (sidebar context menu;
+        // the clicked row is remembered by `crud::context_menu`).
+        #[unsafe(method(newNoteHere:))]
+        fn new_note_here_action(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| crate::crud::menu_command(app, crate::crud::Command::NewNote));
+        }
+
+        #[unsafe(method(newFolderHere:))]
+        fn new_folder_here_action(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| crate::crud::menu_command(app, crate::crud::Command::NewFolder));
+        }
+
+        #[unsafe(method(renameItem:))]
+        fn rename_item_action(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| crate::crud::menu_command(app, crate::crud::Command::Rename));
+        }
+
+        #[unsafe(method(trashItem:))]
+        fn trash_item_action(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| crate::crud::menu_command(app, crate::crud::Command::Trash));
+        }
+
+        #[unsafe(method(revealItem:))]
+        fn reveal_item_action(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| crate::crud::menu_command(app, crate::crud::Command::Reveal));
+        }
     }
 );
 
@@ -352,7 +429,7 @@ pub fn controller(mtm: MainThreadMarker) -> Retained<Controller> {
 // ----- Menu items ----------------------------------------------------------------------
 
 /// A menu item that targets the library [`Controller`] directly.
-fn menu_item(
+pub(crate) fn menu_item(
     mtm: MainThreadMarker,
     title: &str,
     action: objc2::runtime::Sel,
@@ -375,14 +452,36 @@ fn menu_item(
     item
 }
 
-/// File > New (⌘N).
+/// File > New Note (⌘N).
 pub fn new_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     menu_item(
         mtm,
-        "New",
+        "New Note",
         sel!(newNote:),
         "n",
         NSEventModifierFlags::Command,
+    )
+}
+
+/// File > New Folder (⇧⌘N).
+pub fn new_folder_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    menu_item(
+        mtm,
+        "New Folder",
+        sel!(newFolder:),
+        "n",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    )
+}
+
+/// File > Rename… (no shortcut): renames the open note.
+pub fn rename_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    menu_item(
+        mtm,
+        "Rename…",
+        sel!(renameNote:),
+        "",
+        NSEventModifierFlags::empty(),
     )
 }
 
@@ -427,17 +526,26 @@ pub fn go_menu(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
 
 // ----- Window chrome --------------------------------------------------------------------
 
-struct Chrome {
+pub(crate) struct Chrome {
     container: Retained<NSView>,
     sidebar: Retained<BoxView>,
     editor: Retained<NSScrollView>,
-    list: Retained<RowList>,
+    pub(crate) list: Retained<RowList>,
+    pub(crate) scroll: Retained<NSScrollView>,
+    pub(crate) plus: Retained<NSButton>,
     title: Retained<NSTextField>,
-    faces: Faces,
-    colors: PaletteColors,
-    visible: Cell<bool>,
+    /// A short, non-modal note at the foot of the sidebar (rename errors).
+    pub(crate) message: Retained<NSTextField>,
+    pub(crate) message_seq: Cell<u64>,
+    pub(crate) faces: Faces,
+    pub(crate) colors: PaletteColors,
+    pub(crate) visible: Cell<bool>,
     /// The library changed while the sidebar was hidden: rebuild on show.
     stale: Cell<bool>,
+    /// The inline rename field, while a row title is being edited.
+    pub(crate) edit: RefCell<Option<crate::crud::InlineEdit>>,
+    /// A rebuild was skipped while editing; run it when the edit ends.
+    pub(crate) rebuild_pending: Cell<bool>,
     /// Row titles already styled, by name (a library re-listing restyles
     /// only names it has not seen).
     names: RefCell<HashMap<String, Retained<NSAttributedString>>>,
@@ -462,7 +570,7 @@ impl Chrome {
     }
 
     /// Slides the sidebar in or out (or jumps, without `animate`).
-    fn set_visible(&self, visible: bool, animate: bool) {
+    pub(crate) fn set_visible(&self, visible: bool, animate: bool) {
         self.visible.set(visible);
         if visible && self.stale.get() {
             rebuild_sidebar();
@@ -529,18 +637,20 @@ pub fn install_chrome(
     title.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
     sidebar.addSubview(&title);
 
-    // SAFETY: `newNote:` is implemented by `Controller`, which lives for
-    // the whole process.
+    // SAFETY: `showNewMenu:` is implemented by `Controller`, which lives
+    // for the whole process.
     let plus = unsafe {
         NSButton::buttonWithTitle_target_action(
             &NSString::from_str("+"),
             Some(&*controller),
-            Some(sel!(newNote:)),
+            Some(sel!(showNewMenu:)),
             mtm,
         )
     };
     plus.setBordered(false);
-    plus.setToolTip(Some(&NSString::from_str("New Note (⌘N)")));
+    plus.setToolTip(Some(&NSString::from_str(
+        "New Note (⌘N) or New Folder (⇧⌘N)",
+    )));
     plus.setFrame(NSRect::new(
         NSPoint::new(SIDEBAR_WIDTH - 44.0, height - 40.0),
         NSSize::new(30.0, 26.0),
@@ -562,7 +672,37 @@ pub fn install_chrome(
     );
     list.set_glyph_column(true);
     list.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-    list.set_on_click(|index, _clicks| with_app(|app| sidebar_click(app, index)));
+    list.set_focusable(true);
+    list.set_on_click(|index, clicks| with_app(|app| sidebar_click(app, index, clicks)));
+    list.set_on_key(|key, event| {
+        let handled = Cell::new(false);
+        with_app(|app| handled.set(crate::crud::sidebar_key(app, key, event)));
+        handled.get()
+    });
+    list.set_on_menu(crate::crud::context_menu);
+    list.set_drag_handlers(
+        DragHandlers {
+            url: Box::new(|index| {
+                let path = with_lib(|lib| {
+                    lib.rows.get(index).map(|row| match &row.kind {
+                        RowKind::Folder(rel) => lib.vault.root().join(rel),
+                        RowKind::Note(path) => path.clone(),
+                    })
+                })
+                .flatten()?;
+                Some(NSURL::fileURLWithPath(&NSString::from_str(
+                    &path.to_string_lossy(),
+                )))
+            }),
+            validate: Box::new(crate::crud::validate_drop),
+            drop: Box::new(|source, target| {
+                let done = Cell::new(false);
+                with_app(|app| done.set(crate::crud::drop_row(app, source, target)));
+                done.get()
+            }),
+        },
+        colors.caret.clone(),
+    );
 
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
@@ -582,6 +722,19 @@ pub fn install_chrome(
     scroll.setDocumentView(Some(&list));
     sidebar.addSubview(&scroll);
 
+    let message = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
+    message.setFont(Some(&Faces::new(SIDEBAR_FONT_SIZE - 2.0).regular));
+    message.setTextColor(Some(&colors.text));
+    message.setDrawsBackground(true);
+    message.setBackgroundColor(Some(&colors.background));
+    message.setFrame(NSRect::new(
+        NSPoint::new(16.0, 12.0),
+        NSSize::new(SIDEBAR_WIDTH - 32.0, 48.0),
+    ));
+    message.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxYMargin);
+    message.setHidden(true);
+    sidebar.addSubview(&message);
+
     editor.setFrame(NSRect::new(NSPoint::ZERO, frame.size));
     container.addSubview(&sidebar);
     container.addSubview(editor);
@@ -592,11 +745,17 @@ pub fn install_chrome(
         sidebar,
         editor: editor.retain(),
         list,
+        scroll,
+        plus,
         title,
+        message,
+        message_seq: Cell::new(0),
         faces,
         colors,
         visible: Cell::new(false),
         stale: Cell::new(false),
+        edit: RefCell::new(None),
+        rebuild_pending: Cell::new(false),
         names: RefCell::new(HashMap::new()),
     };
     CHROME.with(|c| *c.borrow_mut() = Some(Rc::new(chrome)));
@@ -635,7 +794,7 @@ fn defaults_set_string(key: &str, value: &str) {
 ///
 /// Skipped while the sidebar is hidden (it is marked stale and rebuilt
 /// when shown). Titles are styled once per name and cached.
-fn rebuild_sidebar() {
+pub(crate) fn rebuild_sidebar() {
     let Some(chrome) = chrome() else {
         return;
     };
@@ -643,19 +802,27 @@ fn rebuild_sidebar() {
         chrome.stale.set(true);
         return;
     }
+    if chrome.edit.borrow().is_some() {
+        // Rows must not move under the rename field: rebuild afterwards.
+        chrome.rebuild_pending.set(true);
+        return;
+    }
     chrome.stale.set(false);
+    chrome.rebuild_pending.set(false);
     let Some((rows, expanded, current, name, empty)) = with_lib(|lib| {
-        lib.rows = build_rows(&lib.entries, &lib.expanded);
+        lib.rows = build_rows(&lib.entries, &lib.folders, &lib.expanded);
+        // The selection, else the open note.
+        let selected = lib.selection.clone().or_else(|| lib.current.clone().map(RowKind::Note));
         (
             lib.rows.clone(),
             lib.expanded.clone(),
-            lib.current.clone(),
+            selected,
             lib.vault
                 .root()
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            lib.entries.is_empty(),
+            lib.entries.is_empty() && lib.folders.is_empty(),
         )
     }) else {
         return;
@@ -673,6 +840,9 @@ fn rebuild_sidebar() {
         .iter()
         .enumerate()
         .map(|(i, row)| {
+            if current.as_ref() == Some(&row.kind) {
+                selected = Some(i);
+            }
             let (glyph, hl) = match &row.kind {
                 RowKind::Folder(rel) => {
                     let open = expanded.contains(rel);
@@ -681,12 +851,7 @@ fn rebuild_sidebar() {
                         runs(&[]),
                     )
                 }
-                RowKind::Note(path) => {
-                    if current.as_deref() == Some(path.as_path()) {
-                        selected = Some(i);
-                    }
-                    (None, runs(&[]))
-                }
+                RowKind::Note(_) => (None, runs(&[])),
             };
             let primary = names
                 .entry(row.name.clone())
@@ -717,31 +882,47 @@ fn rebuild_sidebar() {
             secondary: None,
         });
     }
-    let height = view_rows.len() as f64 * SIDEBAR_ROW_HEIGHT;
+    // Keep the scroll position: a re-listing must not jump the sidebar.
+    let clip = chrome.scroll.contentView();
+    let origin = clip.bounds().origin;
     chrome.list.set_rows(view_rows, selected);
-    let width = chrome.list.frame().size.width;
-    chrome.list.setFrameSize(NSSize::new(width, height));
+    chrome.list.fit_height(clip.bounds().size.height);
+    clip.scrollToPoint(origin);
+    chrome.scroll.reflectScrolledClipView(&clip);
     if let Some(i) = selected {
         chrome.list.reveal(i);
     }
 }
 
-fn sidebar_click(app: &AppDelegate, index: usize) {
+/// A click on sidebar row `index` (`clicks` = click count; an index past
+/// the rows is empty space). A note opens (the sidebar keeps the keyboard,
+/// typing goes on in the editor); a folder opens or closes. A double-click
+/// renames the row inline.
+fn sidebar_click(app: &AppDelegate, index: usize, clicks: isize) {
     let Some(row) = with_lib(|lib| lib.rows.get(index).cloned()).flatten() else {
         return;
     };
-    match row.kind {
+    with_lib(|lib| lib.selection = Some(row.kind.clone()));
+    match &row.kind {
         RowKind::Folder(rel) => {
             with_lib(|lib| {
-                if !lib.expanded.remove(&rel) {
-                    lib.expanded.insert(rel);
+                if !lib.expanded.remove(rel) {
+                    lib.expanded.insert(rel.clone());
                 }
             });
             rebuild_sidebar();
         }
         RowKind::Note(path) => {
-            open_note(app, &path, None);
+            if let Some(chrome) = chrome() {
+                chrome.list.select(Some(index));
+            }
+            if !app.open_path(path) {
+                return;
+            }
         }
+    }
+    if clicks >= 2 {
+        crate::crud::begin_edit(app, row.kind, false);
     }
 }
 
@@ -791,6 +972,7 @@ pub fn open_library(app: &AppDelegate, path: &Path, remember: bool, show: bool) 
             return false;
         }
     };
+    let folders = vault.list_folders().unwrap_or_default();
     let worker = match IndexWorker::spawn() {
         Ok(worker) => Arc::new(worker),
         Err(err) => {
@@ -799,7 +981,8 @@ pub fn open_library(app: &AppDelegate, path: &Path, remember: bool, show: bool) 
         }
     };
     index_files(&worker, entries.iter().map(|e| e.path.clone()).collect());
-    let watcher = start_watcher(&vault);
+    let seq = Arc::new(AtomicU64::new(0));
+    let watcher = start_watcher(&vault, &seq);
     eprintln!(
         "{APP_NAME}: library {} ({} notes)",
         vault.root().display(),
@@ -814,12 +997,15 @@ pub fn open_library(app: &AppDelegate, path: &Path, remember: bool, show: bool) 
         cell.replace(Some(Library {
             vault,
             entries,
+            folders,
             expanded: HashSet::new(),
             rows: Vec::new(),
             current: None,
+            selection: None,
             last_dir,
             worker,
             _watcher: watcher,
+            seq,
             listing_seq: 0,
         }))
     });
@@ -876,9 +1062,9 @@ fn index_files(worker: &Arc<IndexWorker>, paths: Vec<PathBuf>) {
 
 /// Watches the whole vault. A burst of events becomes one background
 /// re-listing, whose result the main thread diffs ([`apply_listing`]).
-fn start_watcher(vault: &Vault) -> Option<VaultWatcher> {
+fn start_watcher(vault: &Vault, seq: &Arc<AtomicU64>) -> Option<VaultWatcher> {
     let queued = Arc::new(AtomicBool::new(false));
-    let seq = Arc::new(AtomicU64::new(0));
+    let seq = Arc::clone(seq);
     let listing_vault = vault.clone();
     let on_event = move |_event| {
         if queued.swap(true, Ordering::AcqRel) {
@@ -893,14 +1079,16 @@ fn start_watcher(vault: &Vault) -> Option<VaultWatcher> {
             // overlap this one; the number orders their results.
             queued.store(false, Ordering::Release);
             let n = seq.fetch_add(1, Ordering::AcqRel) + 1;
-            match vault.list() {
-                Ok(list) => {
+            match (vault.list(), vault.list_folders()) {
+                (Ok(list), Ok(folders)) => {
                     let root = vault.root().to_path_buf();
                     DispatchQueue::main().exec_async(move || {
-                        with_app(|app| apply_listing(app, &root, list, Some(n)));
+                        with_app(|app| apply_listing(app, &root, list, folders, n));
                     });
                 }
-                Err(err) => eprintln!("{APP_NAME}: library re-listing failed: {err}"),
+                (Err(err), _) | (_, Err(err)) => {
+                    eprintln!("{APP_NAME}: library re-listing failed: {err}");
+                }
             }
         });
     };
@@ -913,31 +1101,57 @@ fn start_watcher(vault: &Vault) -> Option<VaultWatcher> {
     }
 }
 
+/// Lists the library now (main thread) and applies it, numbered so a
+/// watcher listing that started earlier and lands later is dropped. Used
+/// right after the app itself changed the library.
+pub(crate) fn relist(app: &AppDelegate) {
+    let Some((vault, seq)) = with_lib(|lib| (lib.vault.clone(), Arc::clone(&lib.seq))) else {
+        return;
+    };
+    let n = seq.fetch_add(1, Ordering::AcqRel) + 1;
+    match (vault.list(), vault.list_folders()) {
+        (Ok(list), Ok(folders)) => apply_listing(app, vault.root(), list, folders, n),
+        (Err(err), _) | (_, Err(err)) => eprintln!("{APP_NAME}: library listing failed: {err}"),
+    }
+}
+
 /// A fresh listing of the library arrived (main thread): update the index
-/// with whatever changed, and the sidebar only when notes were added,
-/// removed or renamed (a save changes just a modified time). `seq` numbers
-/// watcher listings; one older than the last applied is dropped. Listings
-/// made on the main thread pass `None`.
-pub fn apply_listing(app: &AppDelegate, root: &Path, list: Vec<VaultEntry>, seq: Option<u64>) {
+/// with whatever changed, and the sidebar only when notes or folders were
+/// added, removed or renamed (a save changes just a modified time). `seq`
+/// numbers listings; one older than the last applied is dropped.
+pub fn apply_listing(
+    app: &AppDelegate,
+    root: &Path,
+    list: Vec<VaultEntry>,
+    folders: Vec<FolderEntry>,
+    seq: u64,
+) {
     let change = with_lib(|lib| {
-        if lib.vault.root() != root {
+        if lib.vault.root() != root || seq < lib.listing_seq {
             return None;
         }
-        if let Some(n) = seq {
-            if n < lib.listing_seq {
-                return None;
-            }
-            lib.listing_seq = n;
-        }
+        lib.listing_seq = seq;
         let (changed, removed) = diff_entries(&lib.entries, &list);
-        if changed.is_empty() && removed.is_empty() {
+        // Both listings are sorted by `rel_path`.
+        let same_folders = lib.folders.len() == folders.len()
+            && lib
+                .folders
+                .iter()
+                .zip(&folders)
+                .all(|(a, b)| a.rel_path == b.rel_path);
+        if changed.is_empty() && removed.is_empty() && same_folders {
             return None;
         }
-        // Both listings are sorted by `rel_path`.
         let same_notes = lib.entries.len() == list.len()
             && lib.entries.iter().zip(&list).all(|(a, b)| a.path == b.path);
         lib.entries = list;
-        Some((changed, removed, Arc::clone(&lib.worker), !same_notes))
+        lib.folders = folders;
+        Some((
+            changed,
+            removed,
+            Arc::clone(&lib.worker),
+            !same_notes || !same_folders,
+        ))
     })
     .flatten();
     let Some((changed, removed, worker, notes_changed)) = change else {
@@ -982,6 +1196,11 @@ pub fn on_document_loaded(app: &AppDelegate) {
         if lib.current == new && !expanded {
             return None;
         }
+        if lib.current != new {
+            if let Some(path) = &new {
+                lib.selection = Some(RowKind::Note(path.clone()));
+            }
+        }
         lib.current = new.clone();
         // Same rows, another note: only the highlight moves.
         let row = new.and_then(|path| {
@@ -996,7 +1215,12 @@ pub fn on_document_loaded(app: &AppDelegate) {
         return;
     };
     match chrome() {
-        Some(chrome) if !expanded && chrome.visible.get() && !chrome.stale.get() => {
+        Some(chrome)
+            if !expanded
+                && chrome.visible.get()
+                && !chrome.stale.get()
+                && chrome.edit.borrow().is_none() =>
+        {
             chrome.list.select(row);
             if let Some(i) = row {
                 chrome.list.reveal(i);
@@ -1054,51 +1278,9 @@ pub fn open_note(app: &AppDelegate, path: &Path, select: Option<Utf16Range>) -> 
     true
 }
 
-/// File > New. With a library open, the note is created right away as
-/// `Untitled.md` (or `Untitled N.md`) in the folder of the last opened note,
-/// so it is autosaved, watched and listed like any other; without one it
-/// is an untitled document (saved through the save panel).
+/// File > New Note (⌘N): see [`crate::crud::new_note`].
 pub fn new_note(app: &AppDelegate) {
-    if !app.confirm_replace() {
-        return;
-    }
-    let target = with_lib(|lib| (lib.vault.clone(), lib.last_dir.clone()));
-    if let Some((vault, dir)) = target {
-        let rel_dir = dir
-            .strip_prefix(vault.root())
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let dir = vault.root().join(&rel_dir);
-        // `unique_untitled` checks names; `create_note` never overwrites,
-        // so a name taken meanwhile just tries the next one.
-        let mut created = None;
-        for _ in 0..3 {
-            let name = unique_untitled(&dir);
-            let title = strip_note_extension(&name).to_owned();
-            match vault.create_note(&rel_dir, &title) {
-                Ok(path) => {
-                    created = Some(path);
-                    break;
-                }
-                Err(CoreError::AlreadyExists(_)) => continue,
-                Err(err) => {
-                    eprintln!(
-                        "{APP_NAME}: could not create a note in {}: {err}",
-                        dir.display()
-                    );
-                    break;
-                }
-            }
-        }
-        if let Some(path) = created {
-            if let Ok(list) = vault.list() {
-                apply_listing(app, vault.root(), list, None);
-            }
-            open_note(app, &path, None);
-            return;
-        }
-    }
-    new_untitled_note(app);
+    crate::crud::new_note(app);
 }
 
 /// An untitled document (no file until the first save), after
@@ -1216,9 +1398,8 @@ fn follow_wiki(app: &AppDelegate, name: &str, current: Option<&Path>) -> bool {
                 text: String::new(),
             });
             // Show it in the sidebar now instead of waiting for the watcher.
-            if let Ok(list) = vault.list() {
-                apply_listing(app, vault.root(), list, None);
-            }
+            let _ = vault;
+            relist(app);
             open_note(app, &path, None)
         }
         Err(err) => {
@@ -1269,7 +1450,7 @@ pub fn schedule_from_env() {
 
 /// Clicks sidebar row `index`, for self-checks.
 pub fn click_row_for_selftest(app: &AppDelegate, index: usize) {
-    sidebar_click(app, index);
+    sidebar_click(app, index, 1);
 }
 
 /// The sidebar's folder names and notes as `(depth, name, is_folder)`.
@@ -1323,7 +1504,7 @@ mod tests {
 
     #[test]
     fn rows_list_folders_first_then_notes_sorted() {
-        let rows = build_rows(&sample(), &HashSet::new());
+        let rows = build_rows(&sample(), &[], &HashSet::new());
         let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["Journal", "Projects", "alpha", "Zeta"]);
         assert!(matches!(rows[0].kind, RowKind::Folder(_)));
@@ -1334,7 +1515,7 @@ mod tests {
     fn expanded_folders_show_children_nested() {
         let expanded: HashSet<PathBuf> =
             [PathBuf::from("Projects"), PathBuf::from("Projects/old")].into();
-        let rows = build_rows(&sample(), &expanded);
+        let rows = build_rows(&sample(), &[], &expanded);
         let shape: Vec<_> = rows.iter().map(|r| (r.depth, r.name.as_str())).collect();
         assert_eq!(
             shape,
@@ -1350,10 +1531,78 @@ mod tests {
         );
     }
 
+    fn folder(rel: &str) -> FolderEntry {
+        FolderEntry {
+            path: PathBuf::from("/lib").join(rel),
+            rel_path: PathBuf::from(rel),
+            name: Path::new(rel)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn empty_folders_are_listed_and_sorted_with_the_others() {
+        let folders = [
+            folder("Empty"),
+            folder("Projects"),
+            folder("Projects/old"),
+            folder("Projects/new empty"),
+        ];
+        let rows = build_rows(&sample(), &folders, &HashSet::new());
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Empty", "Journal", "Projects", "alpha", "Zeta"]);
+        let expanded: HashSet<PathBuf> = [PathBuf::from("Projects")].into();
+        let rows = build_rows(&sample(), &folders, &expanded);
+        let shape: Vec<_> = rows.iter().map(|r| (r.depth, r.name.as_str())).collect();
+        assert_eq!(
+            shape,
+            [
+                (0, "Empty"),
+                (0, "Journal"),
+                (0, "Projects"),
+                (1, "new empty"),
+                (1, "old"),
+                (1, "Plan"),
+                (0, "alpha"),
+                (0, "Zeta"),
+            ]
+        );
+        assert_eq!(
+            rows[3].kind,
+            RowKind::Folder(PathBuf::from("Projects/new empty"))
+        );
+    }
+
+    #[test]
+    fn folders_alone_build_rows() {
+        let rows = build_rows(&[], &[folder("a"), folder("a/b")], &HashSet::new());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, RowKind::Folder(PathBuf::from("a")));
+    }
+
+    #[test]
+    fn unique_names_skip_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(unique_name(dir.path(), "Untitled Folder", ""), "Untitled Folder");
+        std::fs::create_dir(dir.path().join("Untitled Folder")).unwrap();
+        assert_eq!(
+            unique_name(dir.path(), "Untitled Folder", ""),
+            "Untitled Folder 2"
+        );
+        std::fs::write(dir.path().join("Untitled Folder 2"), "").unwrap();
+        assert_eq!(
+            unique_name(dir.path(), "Untitled Folder", ""),
+            "Untitled Folder 3"
+        );
+    }
+
     #[test]
     fn collapsed_ancestor_hides_expanded_child() {
         let expanded: HashSet<PathBuf> = [PathBuf::from("Projects/old")].into();
-        let rows = build_rows(&sample(), &expanded);
+        let rows = build_rows(&sample(), &[], &expanded);
         assert!(rows.iter().all(|r| r.name != "Archive"));
     }
 

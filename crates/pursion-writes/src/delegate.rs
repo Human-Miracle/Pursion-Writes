@@ -597,6 +597,21 @@ impl AppDelegate {
         }
     }
 
+    /// The app itself renamed or moved the open document's file (sidebar
+    /// rename, move, folder rename) to `path`: follow it (new path, watcher
+    /// on the new folder, window title) instead of treating the old path as
+    /// deleted. Pending edits must have been flushed before the move.
+    pub fn document_relocated(&self, path: &Path) {
+        if let Some(session) = self.ivars().session.borrow_mut().as_mut() {
+            eprintln!("{APP_NAME}: document moved to {}", path.display());
+            session.doc.relocate(path);
+            session.rewatch();
+            session.found_again();
+        }
+        self.update_window();
+        crate::library::on_document_loaded(self);
+    }
+
     /// Title (file name), proxy icon and edited dot.
     fn update_window(&self) {
         let Some(window) = self.ivars().window.get() else {
