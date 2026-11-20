@@ -38,6 +38,11 @@
 	<!-- Relative to Contents/Resources; must match FONT_DIR_NAME in fonts.rs. -->
 	<key>ATSApplicationFontsPath</key>
 	<string>fonts</string>
+	<!-- In-app dictation (Edit › Start Dictation (Pursion), dictation.rs). -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Pursion Writes listens only while dictation is on, so you can speak and it writes.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Pursion Writes turns what you say into text in your note. When your language is supported, this happens on your Mac.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

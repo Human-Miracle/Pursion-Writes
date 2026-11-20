@@ -15,6 +15,10 @@ mod crud_selftest;
 #[cfg(target_os = "macos")]
 mod delegate;
 #[cfg(target_os = "macos")]
+mod dictation;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by `dictation`
+mod dictation_text;
+#[cfg(target_os = "macos")]
 mod editor;
 #[cfg(target_os = "macos")]
 mod focus;

@@ -43,6 +43,7 @@ pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Edit > Find", "Find Next", "⌘G"),
     ("Edit > Find", "Find Previous", "⇧⌘G"),
     ("Edit > Find", "Use Selection for Find", "⌘E"),
+    ("Edit", "Start Dictation (Pursion)", "⇧⌘D"),
     ("View", "Focus Mode", "⌘D"),
     ("View", "Typewriter Mode", "⌘T"),
     ("View", "Preview", "⌘R"),

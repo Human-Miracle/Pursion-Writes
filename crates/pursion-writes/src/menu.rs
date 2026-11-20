@@ -145,7 +145,11 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
             item(mtm, "Select All", sel!(selectAll:), "a"),
             sep(),
             find,
-        ],
+        ]
+        .into_iter()
+        .chain([sep()])
+        .chain(crate::dictation::menu_items(mtm))
+        .collect::<Vec<_>>(),
     );
 
     // View: the writing modes (Focus, Typewriter, Syntax Highlight; their

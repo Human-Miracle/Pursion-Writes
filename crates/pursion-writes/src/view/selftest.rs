@@ -32,7 +32,7 @@ fn after(seconds: f64, f: fn(&AppDelegate)) {
 
 /// Schedules the steps when `PURSION_SELFTEST` is set.
 pub fn schedule() {
-    if std::env::var_os("PURSION_SELFTEST").is_none() {
+    if std::env::var_os("PURSION_SELFTEST").is_none() || crate::selftest::dictation_only() {
         return;
     }
     after(0.15, font_step);
