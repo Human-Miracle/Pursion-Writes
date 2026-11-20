@@ -230,3 +230,15 @@ with, Information Architects.
   prompt on close or quit) to keep the text.
 - Full-text search covers the open library folder only, not files outside it.
 - There is no preferences window; the few settings are changed from the menus.
+
+## Sharing a build
+
+`scripts/package.sh` builds a universal (Apple Silicon + Intel) app and wraps it in
+`target/dist/Pursion-Writes-<version>.dmg`, ready to send to other Mac users (macOS 13+).
+
+Without a Developer ID the app is ad-hoc signed, so recipients approve it once
+(the DMG includes "How to open.txt"). To ship a build that opens without warnings,
+join the Apple Developer Program, create a "Developer ID Application" certificate and run:
+
+    xcrun notarytool store-credentials pursion-notary --apple-id <you> --team-id <TEAM>
+    SIGN_IDENTITY="Developer ID Application: <Name> (<TEAM>)" NOTARY_PROFILE=pursion-notary scripts/package.sh
