@@ -50,6 +50,10 @@ run `scripts/make-icon.sh`.
   Changes made to the file on disk by another app are picked up, and
   conflicting edits are never silently lost (you choose which version to
   keep, and the other is saved as a conflict copy next to the file).
+- **Library notes and folders.** In a library you can create, rename, move
+  and delete notes and folders from the sidebar (see below).
+- **Dictation.** Speak and it writes, with spoken punctuation and
+  Markdown commands (⇧⌘D, see below).
 - **Wiki links.** `[[Note name]]` links open the matching note with ⌘-click.
 - **Quick Open and search.** Jump to any note by name with ⌘O, or search the
   full text of the library with ⇧⌘F.
@@ -71,14 +75,93 @@ Your view settings (Focus, Typewriter, Syntax Highlight, Preview, Stats,
 font size, the library sidebar and the last library) are remembered between
 launches.
 
+## Library: notes and folders
+
+Open a folder with File > Open Folder as Library… (⌥⌘O) to get the sidebar
+(⇧⌘L shows or hides it). Everything below changes real files and folders
+on disk, and the open note always follows: renaming or moving it (or the
+folder it is in) never loses text or leaves a missing-file warning.
+
+- **New Note (⌘N).** Creates `Untitled.md` in the selected folder (or the
+  open note's folder), opens it and puts its title in edit mode in the
+  sidebar. Type a name and press Return; the file is renamed and the
+  keyboard goes to the editor. Without a library, ⌘N opens an untitled
+  document as before.
+- **New Folder (⇧⌘N).** Creates "Untitled Folder" in the same way, ready
+  to be named. The "+" button at the top of the sidebar offers both.
+- **Rename.** Press Return on a selected row, choose Rename from the
+  context menu, or use File > Rename… for the open note. Esc cancels. A
+  name cannot be empty, start with a dot, contain `/` or `:`, or match an
+  item already there; you get a short message in the sidebar and the old
+  name stays. The sidebar shows titles without `.md`; type just the title.
+- **Move to Trash (⌘⌫).** With the sidebar focused, ⌘⌫ (or Move to Trash
+  in the context menu) moves the selected note or folder to the Trash, so
+  it can be put back from Finder. Folders that contain anything ask for
+  confirmation first. If the open note is trashed, unsaved edits are saved
+  first and the next note in its folder opens (or an empty page). A plain
+  ⌫ in the sidebar does nothing; it never edits the note.
+- **Drag to move.** Drag a note or folder onto a folder to move it there,
+  or onto empty space below the rows to move it to the top level. A folder
+  cannot go into itself, and nothing is overwritten: a name already taken
+  in the target folder refuses the drop. Dropping on another app copies
+  the file rather than moving it.
+- **Context menu.** Right-click a row for New Note, New Folder, Rename,
+  Move to Trash and Reveal in Finder; right-click empty space for New Note,
+  New Folder and Reveal in Finder.
+- **Keys in the sidebar.** Arrow keys move and fold folders (→ opens, ←
+  closes or goes up), Return renames, Tab or Esc return to the editor, and
+  typing a character goes back to the editor.
+
+## Dictation
+
+Edit > Start Dictation (Pursion), or ⇧⌘D, listens through the microphone
+and writes what you say at the caret. A small capsule at the bottom of the
+editor shows the words heard so far while you speak; they are written into
+the note when each phrase is complete, so Undo (⌘Z) removes one phrase at a
+time ("Undo Dictation"). Press ⇧⌘D again or Esc to stop. Dictation also
+stops when you switch notes, close the window, show the preview, or switch
+to another app, so speech never ends up in the wrong place.
+
+Spoken commands (English, whole words, any capitalisation):
+
+| Say | You get |
+|---|---|
+| "comma", "period" or "full stop", "question mark", "exclamation mark" or "exclamation point", "colon", "semicolon" | `,` `.` `?` `!` `:` `;`, attached to the previous word |
+| "dash" | an em dash `—` |
+| "open quote" … "close quote" (also "end quote", "unquote") | a straight `"` pair around the words |
+| "new line", "new paragraph" | a line break, a blank line |
+| "heading one" / "two" / "three" and the heading text | `#`, `##`, `###` heading on a new line |
+| "bullet" and the text, "new bullet" | a `- ` list item on a new line |
+| "numbered item" | `1. `, `2. `… continuing a list above the caret |
+| "bold" … "end bold" | `**…**` |
+| "italic" … "end italic" | `*…*` |
+
+Spacing and capitalisation are handled for you, and filler words ("um",
+"uh", "erm") are dropped. Other languages are written as heard, without
+commands or filler removal. Choose the language under Edit > Dictation
+Language (the default is the system language).
+
+Privacy and permissions: the first time you dictate, macOS asks for
+Microphone and Speech Recognition access. The microphone is used only while
+dictation is on (the capsule is showing). Recognition runs on your Mac
+whenever the language supports it. For a language that cannot be recognized
+on the Mac, the app asks once before sending your speech (never your
+notes) to Apple's servers, and does not dictate in that language if you
+say no. If you decline a permission, turn Pursion Writes on in System
+Settings > Privacy & Security > Microphone / Speech Recognition. Dictation
+needs the app bundle from `scripts/bundle.sh` to ask for these permissions;
+the plain `cargo run` binary has no usage descriptions.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
 |---|---|
 | **File** | |
-| New | ⌘N |
+| New Note | ⌘N |
+| New Folder | ⇧⌘N |
 | Open… | ⇧⌘O |
 | Open Folder as Library… | ⌥⌘O |
+| Rename… (the open note) | Menu only |
 | Save | ⌘S |
 | Close | ⌘W |
 | Quit | ⌘Q |
@@ -93,6 +176,11 @@ launches.
 | Find Next | ⌘G |
 | Find Previous | ⇧⌘G |
 | Use Selection for Find | ⌘E |
+| Start Dictation (Pursion) | ⇧⌘D |
+| Dictation Language | Menu only |
+| **Sidebar (when it has the keyboard)** | |
+| Rename the selected row | Return |
+| Move the selected row to the Trash | ⌘⌫ |
 | **Go** | |
 | Quick Open… | ⌘O |
 | Search in Library… | ⇧⌘F |
@@ -131,6 +219,13 @@ with, Information Architects.
 - Preview is a read-only rendering. It does not run scripts.
 - Syntax Highlight depends on the system's language tagger. It is
   approximate, and works best with ordinary prose.
+- Dictation is tuned for English. It needs a microphone and, for most
+  languages, works offline; a phrase is only written once recognition
+  finishes it. If a phrase gets no final result in a few seconds, the
+  words heard so far are written as they are.
+- Library changes are limited to notes (`.md`) and folders: other files in
+  a library are not listed, but a folder holding them still asks before it
+  goes to the Trash.
 - Untitled documents are not autosaved. Save them with ⌘S (or accept the
   prompt on close or quit) to keep the text.
 - Full-text search covers the open library folder only, not files outside it.

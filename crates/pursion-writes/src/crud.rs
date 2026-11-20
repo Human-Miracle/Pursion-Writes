@@ -70,6 +70,9 @@ pub(crate) struct InlineEdit {
     pub(crate) field: Retained<NSTextField>,
     _delegate: Retained<RenameDelegate>,
     original: String,
+    /// The library root the row belonged to: a commit after another
+    /// library was opened is refused.
+    root: PathBuf,
     /// The item was just created (⌘N / ⇧⌘N): after the edit a new note
     /// hands the keyboard to the editor.
     is_new: bool,
@@ -203,6 +206,7 @@ pub fn begin_edit(app: &AppDelegate, kind: RowKind, is_new: bool) {
         field: field.clone(),
         _delegate: delegate,
         original: name,
+        root: with_lib(|lib| lib.vault.root().to_path_buf()).unwrap_or_default(),
         is_new,
     });
     if let Some(window) = app.window() {
@@ -246,7 +250,8 @@ fn finish(app: &AppDelegate, id: Option<u64>, commit: bool, refocus: bool) {
     }
     edit.field.removeFromSuperview();
     let changed = text.trim() != edit.original;
-    if commit && changed {
+    let same_library = with_lib(|lib| lib.vault.root() == edit.root).unwrap_or(false);
+    if commit && changed && same_library {
         if let Err(message) = rename(app, &edit.kind, &text) {
             show_message(&message);
         }
@@ -486,8 +491,16 @@ pub fn new_note_in(app: &AppDelegate, dir: &Path) {
         text: String::new(),
     });
     relist(app);
-    if !app.open_path(&path) {
-        return;
+    // Already confirmed above: opening must not ask a second time.
+    match Document::open(&path) {
+        Ok(doc) => app.load(doc),
+        Err(err) => {
+            let _ = std::fs::remove_file(&path);
+            worker.send(IndexRequest::Remove { path });
+            relist(app);
+            show_message(&format!("The note could not be opened. {err}"));
+            return;
+        }
     }
     begin_edit(app, RowKind::Note(path), true);
 }
@@ -668,12 +681,16 @@ pub fn trash(app: &AppDelegate, kind: &RowKind) -> bool {
     } else {
         vec![path.clone()]
     };
-    if is_folder && !notes.is_empty() {
+    if is_folder && std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_some()) {
         let n = notes.len();
-        let message = format!(
-            "Move “{name}” and its {n} note{} to the Trash?",
-            if n == 1 { "" } else { "s" }
-        );
+        let message = if n == 0 {
+            format!("Move “{name}” and everything in it to the Trash?")
+        } else {
+            format!(
+                "Move “{name}” and its {n} note{} to the Trash?",
+                if n == 1 { "" } else { "s" }
+            )
+        };
         let answer = app.alert(
             &message,
             "You can put them back from the Trash in Finder.",

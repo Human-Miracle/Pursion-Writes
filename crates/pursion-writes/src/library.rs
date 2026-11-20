@@ -1029,6 +1029,8 @@ pub fn open_library(app: &AppDelegate, path: &Path, remember: bool, show: bool) 
         defaults_set_string(DEFAULTS_LIBRARY, &vault.root().to_string_lossy());
     }
     let last_dir = vault.root().to_path_buf();
+    // A title still being edited belongs to the library being left.
+    crate::crud::cancel_edit(app);
     // Replaces (and so stops watching / indexing) any previous library.
     let previous = LIB.with(|cell| {
         cell.replace(Some(Library {

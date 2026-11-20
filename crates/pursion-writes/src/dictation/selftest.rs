@@ -68,6 +68,11 @@ thread_local! {
     static SCRIPT: RefCell<VecDeque<Step>> = const { RefCell::new(VecDeque::new()) };
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// Document text after each commit.
+    /// Document length when the current dictation started: partial words
+    /// must leave it unchanged (so re-runs on the same file still pass).
+    static START_LEN: Cell<usize> = const { Cell::new(0) };
+    /// Occurrences of "w12" in the document when dictation started.
+    static START_W12: Cell<usize> = const { Cell::new(0) };
     static COMMITS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Document text when the long session started.
     static BASE: RefCell<String> = const { RefCell::new(String::new()) };
@@ -444,6 +449,8 @@ fn check_language_menu(app: &AppDelegate, d: &Dictation) {
 fn start(app: &AppDelegate, d: &Dictation) {
     caret_to_end(app);
     MARK.with(|m| *m.borrow_mut() = doc(app));
+    START_LEN.with(|l| l.set(doc(app).len()));
+    START_W12.with(|l| l.set(doc(app).to_lowercase().matches("w12").count()));
     d.toggle();
 }
 
@@ -467,7 +474,7 @@ fn check_partial_in_capsule(app: &AppDelegate, d: &Dictation) {
         "partial words in the capsule",
     );
     check(
-        !doc(app).to_lowercase().contains("w12"),
+        doc(app).to_lowercase().matches("w12").count() == START_W12.with(Cell::get),
         "partial words not in the document",
     );
     snapshot(app, "");
@@ -765,7 +772,7 @@ fn switch_note(app: &AppDelegate, _d: &Dictation) {
     }
     // The words are still partial: nothing was committed yet.
     check(
-        !doc(app).contains("switching notes now"),
+        doc(app).len() == START_LEN.with(Cell::get),
         "words still partial",
     );
     check(app.open_path(&other), "opened the other note");
@@ -790,7 +797,7 @@ fn check_switched(app: &AppDelegate, d: &Dictation) {
 fn show_preview(app: &AppDelegate, _d: &Dictation) {
     MARK.with(|m| *m.borrow_mut() = String::from("Other note\n"));
     check(
-        !doc(app).contains("before the preview"),
+        doc(app).len() == START_LEN.with(Cell::get),
         "words still partial",
     );
     app.toggle_preview();

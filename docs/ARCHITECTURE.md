@@ -93,8 +93,12 @@ UTF-16 units before the caret, raw, VoiceOptions)` (both options off for
 non-English locales) -> `insertText:replacementRange:` at the end of the
 selection, inside an explicit top-level undo group ("Undo Dictation"), so
 it takes the normal edit path (storage delegate -> `Document` ->
-highlighter -> autosave). Partial results only ever show in the capsule
-(bottom centre of the editor, body font, greyed, two lines, pulsing caret-
+highlighter -> autosave). Partial results show in the capsule and are
+committed only as a fallback (a rotated segment with no final after 5 s,
+the 2 s graceful-stop timeout, or a forced stop), so no words are lost;
+only `Transcript::began` creates segments, and late events for committed
+ones are ignored. The capsule sits at the
+bottom centre of the editor (body font, greyed, two lines, pulsing caret-
 blue dot). ⇧⌘D again, Esc and app deactivation stop gracefully (wait up to
 2 s for the last final); note switch (`confirm_replace`), window close /
 quit (`prepare_to_close`) and showing the preview (`Preview::show`) stop at

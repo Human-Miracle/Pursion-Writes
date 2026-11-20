@@ -196,6 +196,10 @@ pub struct ListIvars {
     press: Cell<Option<(usize, NSPoint)>>,
     /// Row being dragged out of this list.
     drag_source: Cell<Option<usize>>,
+    /// The file the dragged row stood for when the drag began: if rows were
+    /// rebuilt meanwhile and `drag_source` no longer names it, the drop is
+    /// refused.
+    drag_path: RefCell<Option<String>>,
     /// Current drop highlight: a row, or `Some(None)` for the whole list.
     drop_target: Cell<Option<Option<usize>>>,
     /// Outline colour of the drop highlight.
@@ -351,6 +355,7 @@ define_class!(
             _operation: NSDragOperation,
         ) {
             self.ivars().drag_source.set(None);
+            *self.ivars().drag_path.borrow_mut() = None;
             self.set_drop_target(None);
         }
     }
@@ -380,6 +385,7 @@ impl RowList {
             drag: RefCell::new(None),
             press: Cell::new(None),
             drag_source: Cell::new(None),
+            drag_path: RefCell::new(None),
             drop_target: Cell::new(None),
             accent: RefCell::new(None),
             min_height: Cell::new(0.0),
@@ -481,6 +487,30 @@ impl RowList {
         (handlers.validate)(source, target).is_some() && (handlers.drop)(source, target)
     }
 
+    /// Starts a drag of row `index` without the mouse (self-checks).
+    pub fn begin_drag_for_selftest(&self, index: usize) -> bool {
+        let Some(handlers) = self.ivars().drag.borrow().clone() else {
+            return false;
+        };
+        let Some(url) = (handlers.url)(index) else {
+            return false;
+        };
+        self.ivars().drag_source.set(Some(index));
+        *self.ivars().drag_path.borrow_mut() = url.path().map(|p| p.to_string());
+        true
+    }
+
+    /// Ends the drag of [`Self::begin_drag_for_selftest`].
+    pub fn end_drag_for_selftest(&self) {
+        self.ivars().drag_source.set(None);
+        *self.ivars().drag_path.borrow_mut() = None;
+    }
+
+    /// Does the drag still name the item it began with?
+    pub fn drag_is_live_for_selftest(&self) -> bool {
+        self.live_drag_source().is_some()
+    }
+
     /// Whether dropping `source` over `target` would be accepted.
     pub fn validate_drop_for_selftest(&self, source: usize, target: Option<usize>) -> bool {
         self.ivars()
@@ -504,10 +534,9 @@ impl RowList {
     fn perform_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
         let accepted = self.update_drop(info) != NSDragOperation::None;
         self.set_drop_target(None);
-        let (Some(source), Some(handlers)) = (
-            self.ivars().drag_source.get(),
-            self.ivars().drag.borrow().clone(),
-        ) else {
+        let (Some(source), Some(handlers)) =
+            (self.live_drag_source(), self.ivars().drag.borrow().clone())
+        else {
             return false;
         };
         if !accepted {
@@ -530,6 +559,8 @@ impl RowList {
             124 => ListKey::Right,
             36 | 76 => ListKey::Return,
             51 | 117 if command => ListKey::Delete,
+            // A plain ⌫ / ⌦ must never reach the editor's text.
+            51 | 117 => return true,
             53 => ListKey::Escape,
             48 => ListKey::Tab,
             _ if command || flags.contains(NSEventModifierFlags::Control) => return false,
@@ -569,6 +600,7 @@ impl RowList {
             item.setDraggingFrame_contents(frame, image.as_deref().map(|i| i as &AnyObject));
         }
         iv.drag_source.set(Some(index));
+        *iv.drag_path.borrow_mut() = url.path().map(|p| p.to_string());
         let items = NSArray::from_retained_slice(&[item]);
         self.beginDraggingSessionWithItems_event_source(
             &items,
@@ -586,6 +618,16 @@ impl RowList {
         Some(image)
     }
 
+    /// The row being dragged, unless the rows changed under the drag so
+    /// that its index now stands for another item.
+    fn live_drag_source(&self) -> Option<usize> {
+        let iv = self.ivars();
+        let source = iv.drag_source.get()?;
+        let handlers = iv.drag.borrow().clone()?;
+        let now = (handlers.url)(source)?.path().map(|p| p.to_string());
+        (now == *iv.drag_path.borrow()).then_some(source)
+    }
+
     /// Validates a drag over the list and moves the highlight.
     fn update_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
         let iv = self.ivars();
@@ -596,7 +638,7 @@ impl RowList {
             )
         });
         let (true, Some(source), Some(handlers)) =
-            (from_self, iv.drag_source.get(), iv.drag.borrow().clone())
+            (from_self, self.live_drag_source(), iv.drag.borrow().clone())
         else {
             self.set_drop_target(None);
             return NSDragOperation::None;

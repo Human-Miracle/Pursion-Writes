@@ -140,6 +140,7 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   the capsule (and `<name>-long.png`, two lines). Real listening needs the
   bundle (`scripts/bundle.sh`; the usage descriptions are in Info.plist)
   and a person to grant microphone + speech recognition access.
+  The scenario is re-runnable on the same scratch file.
 - Shortcut map (keep it in sync with `menu_selftest::SHORTCUTS`): File: New
   Note ⌘N, New Folder ⇧⌘N, Open… ⇧⌘O, Open Folder as Library… ⌥⌘O,
   Rename… (none), Save ⌘S, Close ⌘W. Sidebar (when it has the keyboard):

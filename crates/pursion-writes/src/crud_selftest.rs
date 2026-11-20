@@ -20,7 +20,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::MainThreadOnly;
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
-use objc2_foundation::{NSPoint, NSString};
+use objc2_foundation::{NSPoint, NSRange, NSString};
 use pursion_search::IndexRequest;
 
 use crate::crud;
@@ -39,7 +39,7 @@ pub fn schedule_from_env() {
     if std::env::var_os(ENV_VAR).is_none() {
         return;
     }
-    let steps: [fn(&AppDelegate); 11] = [
+    let steps: [fn(&AppDelegate); 12] = [
         step_create_folder,
         step_create_note,
         step_invalid_names,
@@ -50,6 +50,7 @@ pub fn schedule_from_env() {
         step_trash_notes,
         step_trash_open_folder,
         step_after_trash,
+        step_guards,
         step_finish,
     ];
     for (i, step) in steps.into_iter().enumerate() {
@@ -147,6 +148,11 @@ fn search_result() -> Option<Vec<PathBuf>> {
 
 /// ⌘⌫ as a real key-down sent to the sidebar list.
 fn press_command_delete(app: &AppDelegate) -> bool {
+    press_delete(app, NSEventModifierFlags::Command)
+}
+
+/// ⌫ with `flags` as a real key-down sent to the sidebar list.
+fn press_delete(app: &AppDelegate, flags: NSEventModifierFlags) -> bool {
     let (Some(chrome), Some(window)) = (library::chrome(), app.window()) else {
         return false;
     };
@@ -154,7 +160,7 @@ fn press_command_delete(app: &AppDelegate) -> bool {
     let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
         NSEventType::KeyDown,
         NSPoint::ZERO,
-        NSEventModifierFlags::Command,
+        flags,
         0.0,
         window.windowNumber(),
         None,
@@ -555,6 +561,121 @@ fn step_after_trash(app: &AppDelegate) {
         doc_is(app, &sibling),
         "and the next note of its folder opens",
     );
+}
+
+/// Review fixes: a plain ⌫ in the sidebar, a drag whose rows moved, a
+/// folder of non-note files, and an inline rename across a library switch.
+fn step_guards(app: &AppDelegate) {
+    let Some(chrome) = library::chrome() else {
+        return;
+    };
+    // A plain ⌫ with the sidebar focused never deletes editor text.
+    selftest::insert(app, 0, "guard text\n");
+    if let Some(editor) = app.editor() {
+        editor.text_view.setSelectedRange(NSRange::new(0, 5));
+    }
+    let before = app.document_text();
+    check(
+        press_delete(app, NSEventModifierFlags::empty()),
+        "⌫ sent to the sidebar",
+    );
+    check(
+        app.document_text() == before && !editor_has_focus(app),
+        "a plain ⌫ in the sidebar leaves the note's text alone",
+    );
+
+    // A drag remembers its item, not its row number.
+    let Some(dragged) = row_index("Journal") else {
+        check(false, &format!("Journal listed {:?}", names()));
+        return;
+    };
+    check(
+        chrome.list.begin_drag_for_selftest(dragged),
+        "a drag begins on Journal",
+    );
+    check(chrome.list.drag_is_live_for_selftest(), "and is live");
+    let shifter = crud_vault().and_then(|v| v.create_folder(&root(), "Aaa Shift").ok());
+    library::relist(app);
+    check(
+        shifter.is_some() && row_index("Journal") != Some(dragged),
+        "a new folder shifted the rows",
+    );
+    check(
+        !chrome.list.drag_is_live_for_selftest()
+            && !chrome
+                .list
+                .drop_for_selftest(dragged, row_index("Aaa Shift")),
+        "after the rows shifted the drop is refused",
+    );
+    chrome.list.end_drag_for_selftest();
+    if let Some(path) = shifter {
+        let _ = std::fs::remove_dir(path);
+    }
+    library::relist(app);
+
+    // A folder holding only non-note files still asks before the Trash.
+    let assets = root().join("Assets Only");
+    let made = std::fs::create_dir(&assets).is_ok()
+        && std::fs::write(assets.join("pic.png"), b"png").is_ok();
+    library::relist(app);
+    match kind_of("Assets Only") {
+        Some(kind) if made => {
+            selftest::answer_next(&[1]);
+            check(
+                !crud::trash(app, &kind) && assets.exists(),
+                "cancelling keeps a folder of non-note files",
+            );
+            check(
+                selftest::last_alert().as_deref()
+                    == Some("Move “Assets Only” and everything in it to the Trash?"),
+                &format!("and it asked ({:?})", selftest::last_alert()),
+            );
+        }
+        _ => check(false, "fixture folder Assets Only listed"),
+    }
+    let _ = std::fs::remove_dir_all(&assets);
+    library::relist(app);
+
+    // An inline rename left open does not follow a library switch.
+    let original = root();
+    let other = original.with_file_name(format!("crud-other-lib-{}", std::process::id()));
+    let made = std::fs::create_dir_all(other.join("Journal")).is_ok()
+        && std::fs::write(other.join("Journal/keep.md"), "keep\n").is_ok();
+    match kind_of("Journal") {
+        Some(kind) if made => {
+            crud::begin_edit(app, kind, false);
+            if let Some(field) = crud::edit_field() {
+                field.setStringValue(&NSString::from_str("Renamed Elsewhere"));
+            }
+            check(
+                library::open_library(app, &other, false, false),
+                "another library opens",
+            );
+            check(
+                crud::edit_field().is_none(),
+                "the open inline rename ended with the switch",
+            );
+            crud::commit_edit(app);
+            check(
+                other.join("Journal").is_dir() && !other.join("Renamed Elsewhere").exists(),
+                "the other library's folder was not renamed",
+            );
+            check(
+                original.join("Journal").is_dir() && !original.join("Renamed Elsewhere").exists(),
+                "and neither was the old one",
+            );
+            check(
+                library::open_library(app, &original, false, false),
+                "the first library reopens",
+            );
+        }
+        _ => check(false, "fixture Journal for the library switch"),
+    }
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+fn crud_vault() -> Option<pursion_core::Vault> {
+    with_lib(|lib| lib.vault.clone())
 }
 
 fn step_finish(app: &AppDelegate) {

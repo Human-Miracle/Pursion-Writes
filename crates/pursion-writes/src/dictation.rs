@@ -19,8 +19,9 @@
 //!   segments into the text view and drives the capsule.
 //! * [`capsule::Capsule`]: the small floating capsule at the bottom centre
 //!   of the editor: a softly pulsing caret-blue dot plus the words heard so
-//!   far (greyed, at most two lines). Volatile text is only ever shown
-//!   there, never written into the document.
+//!   far (greyed, at most two lines). Volatile text is shown there, and
+//!   written into the document only as a fallback when a segment gets no
+//!   final result in time or dictation is stopped at once.
 //!
 //! # Long sessions
 //!
@@ -254,11 +255,17 @@ pub struct Transcript {
     segments: BTreeMap<u64, Segment>,
     /// The segment receiving audio now (not ended, not rotated away).
     current: Option<u64>,
+    /// Highest id already committed or drained. Late events for it (or
+    /// anything older) must not bring a segment back to life.
+    retired: Option<u64>,
 }
 
 impl Transcript {
     /// A segment started at `now`.
     pub fn began(&mut self, id: u64, now: f64) {
+        if self.is_retired(id) {
+            return;
+        }
         self.segments.entry(id).or_insert(Segment {
             began: now,
             changed: now,
@@ -272,10 +279,11 @@ impl Transcript {
     /// New volatile text; returns true when it changed anything. Empty
     /// partials are ignored; a restarted hypothesis keeps the dropped words.
     pub fn partial(&mut self, id: u64, text: &str, now: f64) -> bool {
-        let seg = self.segments.entry(id).or_insert(Segment {
-            began: now,
-            ..Segment::default()
-        });
+        // Only `began` creates segments: a late event for one that was
+        // already committed is dropped.
+        let Some(seg) = self.segments.get_mut(&id) else {
+            return false;
+        };
         if seg.done || seg.text == text || text.trim().is_empty() {
             return false;
         }
@@ -290,7 +298,9 @@ impl Transcript {
     /// The segment ended: with its final text, or (`None`) keeping its last
     /// partial. Returns false when it had already ended.
     pub fn finish(&mut self, id: u64, text: Option<&str>) -> bool {
-        let seg = self.segments.entry(id).or_default();
+        let Some(seg) = self.segments.get_mut(&id) else {
+            return false;
+        };
         if seg.done {
             return false;
         }
@@ -306,6 +316,14 @@ impl Transcript {
             self.current = None;
         }
         true
+    }
+
+    fn is_retired(&self, id: u64) -> bool {
+        self.retired.is_some_and(|r| id <= r)
+    }
+
+    fn retire(&mut self, id: u64) {
+        self.retired = Some(self.retired.map_or(id, |r| r.max(id)));
     }
 
     /// Text of a segment (self-checks, strikes).
@@ -327,12 +345,16 @@ impl Transcript {
         }
         let text = seg.full();
         self.segments.remove(&id);
+        self.retire(id);
         Some(text)
     }
 
     /// Everything not committed yet, in order, final or not (finish now).
     pub fn drain_all(&mut self) -> Vec<String> {
         self.current = None;
+        if let Some(&last) = self.segments.keys().next_back() {
+            self.retire(last);
+        }
         std::mem::take(&mut self.segments)
             .into_values()
             .map(|s| s.full())
@@ -1568,6 +1590,36 @@ mod tests {
         t.began(5, 0.0);
         t.finish(5, Some("five"));
         assert_eq!(t.drain_all(), vec!["three", "five"]);
+        assert!(t.is_settled());
+    }
+
+    #[test]
+    fn late_events_for_committed_segments_are_ignored() {
+        let mut t = Transcript::default();
+        t.began(1, 0.0);
+        t.partial(1, "hello world", 1.0);
+        t.rotated(2.0);
+        t.began(2, 2.0);
+        t.partial(2, "Next words.", 3.0);
+        // No final for segment 1 in time: it expires and commits.
+        t.expire(2.0 + FINAL_TIMEOUT_SECONDS, FINAL_TIMEOUT_SECONDS);
+        assert_eq!(t.take_ready().as_deref(), Some("hello world"));
+        // A final and a partial the recognizer had already queued.
+        assert!(!t.finish(1, Some("hello world.")), "late final");
+        assert!(!t.partial(1, "hello", 8.0), "late partial");
+        t.began(1, 8.0);
+        assert!(!t.finish(1, None), "late began cannot reopen it either");
+        assert!(t.finish(2, Some("Next words.")));
+        assert_eq!(t.take_ready().as_deref(), Some("Next words."));
+        assert!(!t.has_open());
+        assert!(t.is_settled());
+    }
+
+    #[test]
+    fn events_for_unknown_segments_are_ignored() {
+        let mut t = Transcript::default();
+        assert!(!t.partial(7, "orphan", 0.0));
+        assert!(!t.finish(7, Some("orphan")));
         assert!(t.is_settled());
     }
 }
