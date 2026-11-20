@@ -2,7 +2,8 @@
 
 A native macOS Markdown writing app in Rust, modeled on iA Writer's UI and
 behaviour but with its own name and branding (never show iA logos or the iA
-name in the UI; the only iA mention is the font credit in About/licenses).
+name in the UI; the font licence is shown under Help > Acknowledgements…,
+and nothing else in the app names the foundry).
 
 - App name: **Pursion Writes** · bundle id `com.pursion.writes` · minimum macOS 13
 - Stack: Rust + `objc2` crates driving AppKit directly. Editor = `NSTextView`
@@ -151,6 +152,9 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   Typewriter Mode ⌘T, Syntax Highlight submenu, Preview ⌘R, Bigger ⌘= / ⌘+,
   Smaller ⌘−, Actual Size ⌘0, Show Stats ⌥⌘I, Enter Full Screen ⌃⌘F. Go:
   Quick Open ⌘O, Search in Library ⇧⌘F, Toggle Library Sidebar ⇧⌘L.
+  Help: Acknowledgements… (no shortcut; the bundled OFL licence).
+- `PURSION_ACKNOWLEDGEMENTS_SNAPSHOT=<png>` opens Help > Acknowledgements…
+  at launch and writes that window to the PNG.
 - Startup logs on stderr report the body font and `TextKit 2`. Never call
   `-[NSTextView layoutManager]`: it silently drops the view to TextKit 1.
 

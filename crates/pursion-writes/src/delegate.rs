@@ -50,8 +50,9 @@ use crate::{fonts, fontsize, APP_NAME};
 
 const INITIAL_WINDOW_SIZE: NSSize = NSSize::new(960.0, 720.0);
 const MIN_WINDOW_SIZE: NSSize = NSSize::new(480.0, 320.0);
-/// The only place the font foundry is named (see CLAUDE.md branding rule).
-const FONT_CREDIT: &str = "iA Writer fonts by Information Architects Inc., SIL Open Font License";
+/// The About panel's one line of text. The font licence lives in
+/// Help › Acknowledgements (acknowledgements.rs), not here.
+const ABOUT_CREDIT: &str = "A quiet place to write.";
 /// How often the autosave timer asks the `Autosaver` whether a save is due.
 const AUTOSAVE_TICK_SECONDS: f64 = 0.25;
 
@@ -261,6 +262,12 @@ define_class!(
             show_about_panel(self.mtm());
         }
 
+        // SAFETY: action-method signature, as above (Help > Acknowledgements…).
+        #[unsafe(method(showAcknowledgements:))]
+        fn show_acknowledgements(&self, _sender: Option<&AnyObject>) {
+            crate::acknowledgements::show(self.mtm());
+        }
+
         // SAFETY: action-method signature, as above (File > Open…).
         #[unsafe(method(openFile:))]
         fn open_file_action(&self, _sender: Option<&AnyObject>) {
@@ -458,6 +465,7 @@ impl AppDelegate {
         crate::library::schedule_from_env();
         crate::selftest::schedule_from_env();
         crate::integration_selftest::schedule_from_env();
+        crate::acknowledgements::schedule_from_env();
     }
 
     /// Re-applies the editor insets whenever the clip view (the visible
@@ -1194,9 +1202,9 @@ fn start_autosave_timer() {
     };
 }
 
-/// The standard About panel, with the font credit as its only extra text.
+/// The standard About panel, with a single neutral line as its credits.
 fn show_about_panel(mtm: MainThreadMarker) {
-    let credits = font_credit();
+    let credits = about_credits();
     let name = NSString::from_str(APP_NAME);
     let version = NSString::from_str(env!("CARGO_PKG_VERSION"));
     // An empty build version hides the redundant "(0.1.0)" suffix.
@@ -1218,8 +1226,8 @@ fn show_about_panel(mtm: MainThreadMarker) {
     unsafe { app.orderFrontStandardAboutPanelWithOptions(&options) };
 }
 
-/// Small, centred, secondary-colour credit line.
-fn font_credit() -> Retained<NSAttributedString> {
+/// Small, centred, secondary-colour line for the About panel.
+fn about_credits() -> Retained<NSAttributedString> {
     let paragraph = NSMutableParagraphStyle::new();
     paragraph.setAlignment(NSTextAlignment::Center);
     let font = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
@@ -1239,7 +1247,7 @@ fn font_credit() -> Retained<NSAttributedString> {
     unsafe {
         NSAttributedString::initWithString_attributes(
             NSAttributedString::alloc(),
-            &NSString::from_str(FONT_CREDIT),
+            &NSString::from_str(ABOUT_CREDIT),
             Some(&attributes),
         )
     }

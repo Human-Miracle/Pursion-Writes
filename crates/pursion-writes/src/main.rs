@@ -9,6 +9,8 @@
 //! with conflict detection and external-change reload.
 
 #[cfg(target_os = "macos")]
+mod acknowledgements;
+#[cfg(target_os = "macos")]
 mod crud;
 #[cfg(target_os = "macos")]
 mod crud_selftest;

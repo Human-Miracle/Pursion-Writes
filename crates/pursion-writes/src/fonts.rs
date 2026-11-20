@@ -1,5 +1,5 @@
 //! Bundled iA Writer Quattro S (SIL OFL 1.1, see `resources/fonts/OFL.txt`).
-//! Credit: "iA Writer fonts by Information Architects Inc., SIL OFL 1.1".
+//! The licence is shown under Help › Acknowledgements… (acknowledgements.rs).
 //!
 //! Fonts are registered process-wide with CoreText at startup. Inside the
 //! .app they may already be active via `ATSApplicationFontsPath`; then

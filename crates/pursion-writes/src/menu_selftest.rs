@@ -168,7 +168,15 @@ pub fn check_menu(app: &AppDelegate) {
     eprintln!("menu-selftest: menu bar {tops:?}");
     check(
         tops.iter().map(String::as_str).collect::<Vec<_>>()
-            == [crate::APP_NAME, "File", "Edit", "View", "Go", "Window"],
+            == [
+                crate::APP_NAME,
+                "File",
+                "Edit",
+                "View",
+                "Go",
+                "Window",
+                "Help",
+            ],
         "menu bar order",
     );
     for e in &entries {

@@ -70,7 +70,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
             item(
                 mtm,
                 &format!("About {APP_NAME}"),
-                // Implemented by `AppDelegate` (adds the font credit).
+                // Implemented by `AppDelegate` (a one-line credit only).
                 sel!(showAboutPanel:),
                 "",
             ),
@@ -194,6 +194,19 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
     );
     app.setWindowsMenu(Some(&window_menu));
 
+    // Help: the font licence (Acknowledgements…), implemented by `AppDelegate`.
+    let (help_item, help_menu) = submenu(
+        mtm,
+        "Help",
+        &[item(
+            mtm,
+            "Acknowledgements…",
+            sel!(showAcknowledgements:),
+            "",
+        )],
+    );
+    app.setHelpMenu(Some(&help_menu));
+
     let main = NSMenu::new(mtm);
     for top in [
         app_item,
@@ -202,6 +215,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         view_item,
         crate::library::go_menu(mtm),
         window_item,
+        help_item,
     ] {
         main.addItem(&top);
     }
