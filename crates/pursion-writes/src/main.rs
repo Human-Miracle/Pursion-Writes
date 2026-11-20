@@ -9,6 +9,10 @@
 //! with conflict detection and external-change reload.
 
 #[cfg(target_os = "macos")]
+mod crud;
+#[cfg(target_os = "macos")]
+mod crud_selftest;
+#[cfg(target_os = "macos")]
 mod delegate;
 #[cfg(target_os = "macos")]
 mod editor;

@@ -99,12 +99,24 @@ pub fn scripted_alert(alert: &NSAlert) -> Option<usize> {
     Some(answer)
 }
 
-fn answer_next(answers: &[usize]) {
+pub(crate) fn answer_next(answers: &[usize]) {
     ANSWERS.with(|a| {
         if let Some(queue) = a.borrow_mut().as_mut() {
             queue.extend(answers);
         }
     });
+}
+
+/// Makes alerts answer from the script (other harnesses that need it).
+pub(crate) fn enable_scripted_alerts() {
+    ANSWERS.with(|a| {
+        a.borrow_mut().get_or_insert_with(VecDeque::new);
+    });
+}
+
+/// The message text of the last scripted alert.
+pub(crate) fn last_alert() -> Option<String> {
+    SHOWN.with(|s| s.borrow().last().cloned())
 }
 
 fn alerts_shown() -> usize {
@@ -443,7 +455,7 @@ fn report_marked_attributes(app: &AppDelegate, step: &str) {
     );
 }
 
-fn insert(app: &AppDelegate, at: usize, text: &str) {
+pub(crate) fn insert(app: &AppDelegate, at: usize, text: &str) {
     let Some(editor) = app.editor() else { return };
     editor.text_view.setSelectedRange(NSRange::new(at, 0));
     let replacement = NSRange::new(NSNotFound as usize, 0);

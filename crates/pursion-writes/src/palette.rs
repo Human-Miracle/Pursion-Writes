@@ -17,14 +17,16 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath,
-    NSClipView, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
-    NSPanel, NSParagraphStyleAttributeName, NSResponder, NSTextField, NSTextFieldDelegate,
-    NSTextView, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSClipView, NSColor, NSControl, NSControlTextEditingDelegate, NSDragOperation,
+    NSDraggingContext, NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource,
+    NSEvent, NSEventModifierFlags, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSImage, NSLineBreakMode, NSMenu, NSMutableParagraphStyle,
+    NSPanel, NSParagraphStyleAttributeName, NSPasteboardTypeFileURL, NSResponder, NSTextField,
+    NSTextFieldDelegate, NSTextView, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotification, NSObject,
-    NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotification, NSObject,
+    NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString, NSURL,
 };
 
 use crate::fonts;
@@ -134,7 +136,46 @@ pub enum RowStyle {
 const GLYPH_WIDTH: f64 = 14.0;
 const PAD_X: f64 = 14.0;
 
+/// Pointer travel (points) before a press on a row becomes a drag.
+const DRAG_THRESHOLD: f64 = 4.0;
+
 type ClickHandler = Rc<dyn Fn(usize, isize)>;
+
+/// Keys a focusable [`RowList`] reports (see [`RowList::set_on_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Return,
+    /// ⌘⌫.
+    Delete,
+    Escape,
+    Tab,
+    /// Anything else without ⌘ or ⌃ (typing).
+    Other,
+}
+
+type KeyHandler = Rc<dyn Fn(ListKey, &NSEvent) -> bool>;
+/// `(source row, target row)` -> `Some(highlight)` to accept (see
+/// [`DragHandlers::validate`]).
+type DropValidator = Box<dyn Fn(usize, Option<usize>) -> Option<Option<usize>>>;
+type MenuHandler = Rc<dyn Fn(Option<usize>) -> Option<Retained<NSMenu>>>;
+
+/// Drag and drop of rows inside one list. A row drags as a file URL (so
+/// it can also be dropped on other apps, which may only copy it); drops are
+/// accepted only from the list itself.
+pub struct DragHandlers {
+    /// The file a row stands for; `None` means the row cannot be dragged.
+    pub url: Box<dyn Fn(usize) -> Option<Retained<NSURL>>>,
+    /// Whether row `source` may be dropped over `target` (`None`: empty
+    /// space). `Some(highlight)` accepts and names the row to outline
+    /// (`None`: the whole list); `None` refuses.
+    pub validate: DropValidator,
+    /// Performs the drop; returns whether it happened.
+    pub drop: Box<dyn Fn(usize, Option<usize>) -> bool>,
+}
 
 pub struct ListIvars {
     rows: RefCell<Vec<Row>>,
@@ -146,6 +187,22 @@ pub struct ListIvars {
     row_height: Cell<f64>,
     selection: Retained<NSColor>,
     on_click: RefCell<Option<ClickHandler>>,
+    /// Takes keyboard focus on click (the sidebar; palette lists never do).
+    focusable: Cell<bool>,
+    on_key: RefCell<Option<KeyHandler>>,
+    on_menu: RefCell<Option<MenuHandler>>,
+    drag: RefCell<Option<Rc<DragHandlers>>>,
+    /// Row and window location of the last mouse-down (a drag may start).
+    press: Cell<Option<(usize, NSPoint)>>,
+    /// Row being dragged out of this list.
+    drag_source: Cell<Option<usize>>,
+    /// Current drop highlight: a row, or `Some(None)` for the whole list.
+    drop_target: Cell<Option<Option<usize>>>,
+    /// Outline colour of the drop highlight.
+    accent: RefCell<Option<Retained<NSColor>>>,
+    /// Smallest height of the list (the visible height of its scroll view),
+    /// so empty space below the rows still takes clicks, menus and drops.
+    min_height: Cell<f64>,
 }
 
 define_class!(
@@ -171,29 +228,130 @@ define_class!(
             true
         }
 
+        // SAFETY: matches `-acceptsFirstResponder`.
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            self.ivars().focusable.get()
+        }
+
         // SAFETY: matches `-mouseDown:`.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let point = self.convertPoint_fromView(event.locationInWindow(), None);
             let iv = self.ivars();
-            let slot = (point.y / iv.row_height.get()).floor();
-            if slot < 0.0 {
-                return;
+            if iv.focusable.get() {
+                if let Some(window) = self.window() {
+                    window.makeFirstResponder(Some(self));
+                }
             }
-            // `slot` is a small non-negative whole number here.
-            let index = iv.scroll_top.get() + slot as usize;
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let row = self.row_at(point);
+            iv.press
+                .set(row.map(|index| (index, event.locationInWindow())));
             let handler = iv.on_click.borrow().clone();
-            if index < iv.rows.borrow().len() {
+            // Empty space reports one past the last row.
+            let index = row.unwrap_or_else(|| iv.rows.borrow().len());
+            if row.is_some() || iv.focusable.get() {
                 if let Some(handler) = handler {
                     handler(index, event.clickCount());
                 }
             }
         }
 
+        // SAFETY: matches `-mouseDragged:`.
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.maybe_start_drag(event);
+        }
+
+        // SAFETY: matches `-mouseUp:`.
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            self.ivars().press.set(None);
+        }
+
+        // SAFETY: matches `-keyDown:`; unhandled keys go to super.
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if !self.handle_key(event) {
+                // SAFETY: forwards the same selector and argument to super.
+                unsafe {
+                    let _: () = msg_send![super(self), keyDown: event];
+                }
+            }
+        }
+
+        // SAFETY: matches `-menuForEvent:` (NSEvent*) -> NSMenu*; the
+        // returned menu is autoreleased by the method machinery.
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
+            self.context_menu(event)
+        }
+
         // SAFETY: matches `-drawRect:`.
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.draw_rows(dirty);
+            self.draw_drop_target();
+        }
+
+        // ----- NSDraggingDestination (informal on NSView) -----
+
+        // SAFETY: matches `-draggingEntered:` (id<NSDraggingInfo>) ->
+        // NSDragOperation.
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.update_drop(info)
+        }
+
+        // SAFETY: matches `-draggingUpdated:`, as above.
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.update_drop(info)
+        }
+
+        // SAFETY: matches `-draggingExited:` (id<NSDraggingInfo>).
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _info: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            self.set_drop_target(None);
+        }
+
+        // SAFETY: matches `-performDragOperation:` (id<NSDraggingInfo>) -> BOOL.
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            self.perform_drop(info)
+        }
+    }
+
+    // SAFETY: NSObjectProtocol has no safety requirements.
+    unsafe impl NSObjectProtocol for RowList {}
+
+    // SAFETY: the methods match the NSDraggingSource protocol.
+    unsafe impl NSDraggingSource for RowList {
+        // SAFETY: `-draggingSession:sourceOperationMaskForDraggingContext:`.
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn source_operation_mask(
+            &self,
+            _session: &NSDraggingSession,
+            context: NSDraggingContext,
+        ) -> NSDragOperation {
+            // Inside the app rows move; other apps may only copy the file.
+            if context == NSDraggingContext::WithinApplication {
+                NSDragOperation::Move
+            } else {
+                NSDragOperation::Copy
+            }
+        }
+
+        // SAFETY: `-draggingSession:endedAtPoint:operation:`.
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn dragging_ended(
+            &self,
+            _session: &NSDraggingSession,
+            _point: NSPoint,
+            _operation: NSDragOperation,
+        ) {
+            self.ivars().drag_source.set(None);
+            self.set_drop_target(None);
         }
     }
 );
@@ -216,14 +374,276 @@ impl RowList {
             row_height: Cell::new(row_height),
             selection,
             on_click: RefCell::new(None),
+            focusable: Cell::new(false),
+            on_key: RefCell::new(None),
+            on_menu: RefCell::new(None),
+            drag: RefCell::new(None),
+            press: Cell::new(None),
+            drag_source: Cell::new(None),
+            drop_target: Cell::new(None),
+            accent: RefCell::new(None),
+            min_height: Cell::new(0.0),
         });
         // SAFETY: `-[NSView initWithFrame:]` is the designated initialiser.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    /// `f(row index, click count)` runs on mouse-down inside a row.
+    /// `f(row index, click count)` runs on mouse-down inside a row. A
+    /// focusable list also reports clicks on empty space, as index
+    /// `row_count()`.
     pub fn set_on_click(&self, f: impl Fn(usize, isize) + 'static) {
         *self.ivars().on_click.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Lets the list take keyboard focus when clicked.
+    pub fn set_focusable(&self, on: bool) {
+        self.ivars().focusable.set(on);
+    }
+
+    /// `f(key, event)` runs on key-down while the list has focus; it
+    /// returns whether it handled the key (else AppKit beeps).
+    pub fn set_on_key(&self, f: impl Fn(ListKey, &NSEvent) -> bool + 'static) {
+        *self.ivars().on_key.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// `f(row)` builds the context menu for a right-click on `row` (`None`:
+    /// empty space).
+    pub fn set_on_menu(&self, f: impl Fn(Option<usize>) -> Option<Retained<NSMenu>> + 'static) {
+        *self.ivars().on_menu.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Makes rows draggable and the list a drop target for its own rows.
+    pub fn set_drag_handlers(&self, handlers: DragHandlers, accent: Retained<NSColor>) {
+        *self.ivars().drag.borrow_mut() = Some(Rc::new(handlers));
+        *self.ivars().accent.borrow_mut() = Some(accent);
+        // SAFETY: an AppKit-exported pasteboard type constant.
+        let file_url = unsafe { NSPasteboardTypeFileURL };
+        self.registerForDraggedTypes(&NSArray::from_slice(&[file_url]));
+    }
+
+    /// The row under `point` (view coordinates), if any.
+    pub fn row_at(&self, point: NSPoint) -> Option<usize> {
+        let iv = self.ivars();
+        let h = iv.row_height.get();
+        if h <= 0.0 || point.y < 0.0 {
+            return None;
+        }
+        // A small non-negative whole number here.
+        let index = iv.scroll_top.get() + (point.y / h).floor() as usize;
+        (index < iv.rows.borrow().len()).then_some(index)
+    }
+
+    /// Where an inline editor for row `index`'s title goes (view coordinates).
+    pub fn text_rect(&self, index: usize, field_height: f64) -> NSRect {
+        let iv = self.ivars();
+        let h = iv.row_height.get();
+        let indent = iv.rows.borrow().get(index).map_or(0.0, |r| r.indent);
+        let x0 = PAD_X + indent;
+        let text_x = if iv.glyph_column.get() {
+            x0 + GLYPH_WIDTH
+        } else {
+            x0
+        };
+        let slot = index.saturating_sub(iv.scroll_top.get()) as f64;
+        let width = (self.bounds().size.width - PAD_X + 4.0 - text_x).max(40.0);
+        NSRect::new(
+            NSPoint::new(text_x - 4.0, slot * h + (h - field_height) / 2.0),
+            NSSize::new(width, field_height),
+        )
+    }
+
+    /// Sets the height to fit the rows, but at least `min` (the visible
+    /// height), so the space below the rows belongs to the list.
+    pub fn fit_height(&self, min: f64) {
+        let iv = self.ivars();
+        iv.min_height.set(min);
+        let rows = self.row_count() as f64 * iv.row_height.get();
+        let size = self.frame().size;
+        let height = rows.max(min);
+        if size.height != height {
+            self.setFrameSize(NSSize::new(size.width, height));
+        }
+    }
+
+    /// Shows a drop highlight without a drag (snapshots).
+    pub fn set_drop_target(&self, target: Option<Option<usize>>) {
+        if self.ivars().drop_target.replace(target) != target {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// Runs a drop of row `source` over `target` through the same
+    /// validation and handler as a real drag (self-checks).
+    pub fn drop_for_selftest(&self, source: usize, target: Option<usize>) -> bool {
+        let Some(handlers) = self.ivars().drag.borrow().clone() else {
+            return false;
+        };
+        (handlers.validate)(source, target).is_some() && (handlers.drop)(source, target)
+    }
+
+    /// Whether dropping `source` over `target` would be accepted.
+    pub fn validate_drop_for_selftest(&self, source: usize, target: Option<usize>) -> bool {
+        self.ivars()
+            .drag
+            .borrow()
+            .as_ref()
+            .is_some_and(|h| (h.validate)(source, target).is_some())
+    }
+
+    fn context_menu(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
+        let handler = self.ivars().on_menu.borrow().clone()?;
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        if self.ivars().focusable.get() {
+            if let Some(window) = self.window() {
+                window.makeFirstResponder(Some(self));
+            }
+        }
+        handler(self.row_at(point))
+    }
+
+    fn perform_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+        let accepted = self.update_drop(info) != NSDragOperation::None;
+        self.set_drop_target(None);
+        let (Some(source), Some(handlers)) = (
+            self.ivars().drag_source.get(),
+            self.ivars().drag.borrow().clone(),
+        ) else {
+            return false;
+        };
+        if !accepted {
+            return false;
+        }
+        let point = self.convertPoint_fromView(info.draggingLocation(), None);
+        (handlers.drop)(source, self.row_at(point))
+    }
+
+    fn handle_key(&self, event: &NSEvent) -> bool {
+        let Some(handler) = self.ivars().on_key.borrow().clone() else {
+            return false;
+        };
+        let flags = event.modifierFlags();
+        let command = flags.contains(NSEventModifierFlags::Command);
+        let key = match event.keyCode() {
+            126 => ListKey::Up,
+            125 => ListKey::Down,
+            123 => ListKey::Left,
+            124 => ListKey::Right,
+            36 | 76 => ListKey::Return,
+            51 | 117 if command => ListKey::Delete,
+            53 => ListKey::Escape,
+            48 => ListKey::Tab,
+            _ if command || flags.contains(NSEventModifierFlags::Control) => return false,
+            _ => ListKey::Other,
+        };
+        handler(key, event)
+    }
+
+    /// Starts dragging the pressed row once the pointer has moved far enough.
+    fn maybe_start_drag(&self, event: &NSEvent) {
+        let iv = self.ivars();
+        let (Some((index, start)), Some(handlers)) = (iv.press.get(), iv.drag.borrow().clone())
+        else {
+            return;
+        };
+        let now = event.locationInWindow();
+        if (now.x - start.x).hypot(now.y - start.y) < DRAG_THRESHOLD {
+            return;
+        }
+        iv.press.set(None);
+        let Some(url) = (handlers.url)(index) else {
+            return;
+        };
+        let item = NSDraggingItem::initWithPasteboardWriter(
+            NSDraggingItem::alloc(),
+            ProtocolObject::from_ref(&*url),
+        );
+        let h = iv.row_height.get();
+        let slot = index.saturating_sub(iv.scroll_top.get()) as f64;
+        let frame = NSRect::new(
+            NSPoint::new(0.0, slot * h),
+            NSSize::new(self.bounds().size.width, h),
+        );
+        let image = self.row_image(frame);
+        // SAFETY: the contents are an NSImage (or nil), as documented.
+        unsafe {
+            item.setDraggingFrame_contents(frame, image.as_deref().map(|i| i as &AnyObject));
+        }
+        iv.drag_source.set(Some(index));
+        let items = NSArray::from_retained_slice(&[item]);
+        self.beginDraggingSessionWithItems_event_source(
+            &items,
+            event,
+            ProtocolObject::from_ref(self),
+        );
+    }
+
+    /// The pixels of `rect` as an image (the drag preview).
+    fn row_image(&self, rect: NSRect) -> Option<Retained<NSImage>> {
+        let rep = self.bitmapImageRepForCachingDisplayInRect(rect)?;
+        self.cacheDisplayInRect_toBitmapImageRep(rect, &rep);
+        let image = NSImage::initWithSize(NSImage::alloc(), rect.size);
+        image.addRepresentation(&rep);
+        Some(image)
+    }
+
+    /// Validates a drag over the list and moves the highlight.
+    fn update_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        let iv = self.ivars();
+        let from_self = info.draggingSource().is_some_and(|s| {
+            std::ptr::eq(
+                &*s as *const AnyObject,
+                self as *const Self as *const AnyObject,
+            )
+        });
+        let (true, Some(source), Some(handlers)) =
+            (from_self, iv.drag_source.get(), iv.drag.borrow().clone())
+        else {
+            self.set_drop_target(None);
+            return NSDragOperation::None;
+        };
+        let point = self.convertPoint_fromView(info.draggingLocation(), None);
+        match (handlers.validate)(source, self.row_at(point)) {
+            Some(highlight) => {
+                self.set_drop_target(Some(highlight));
+                NSDragOperation::Move
+            }
+            None => {
+                self.set_drop_target(None);
+                NSDragOperation::None
+            }
+        }
+    }
+
+    /// Outlines the drop target row (or the visible list for empty space).
+    fn draw_drop_target(&self) {
+        let iv = self.ivars();
+        let (Some(target), Some(accent)) = (iv.drop_target.get(), iv.accent.borrow().clone())
+        else {
+            return;
+        };
+        let h = iv.row_height.get();
+        let rect = match target {
+            Some(index) => {
+                let slot = index.saturating_sub(iv.scroll_top.get()) as f64;
+                NSRect::new(
+                    NSPoint::new(7.0, slot * h + 1.5),
+                    NSSize::new(self.bounds().size.width - 14.0, h - 3.0),
+                )
+            }
+            None => {
+                let visible = self.visibleRect();
+                NSRect::new(
+                    NSPoint::new(visible.origin.x + 3.0, visible.origin.y + 3.0),
+                    NSSize::new(visible.size.width - 6.0, visible.size.height - 6.0),
+                )
+            }
+        };
+        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 6.0, 6.0);
+        accent.colorWithAlphaComponent(0.12).setFill();
+        path.fill();
+        accent.setStroke();
+        path.setLineWidth(1.5);
+        path.stroke();
     }
 
     pub fn set_glyph_column(&self, on: bool) {
@@ -256,6 +676,8 @@ impl RowList {
         let iv = self.ivars();
         *iv.rows.borrow_mut() = rows;
         iv.scroll_top.set(0);
+        // Rows changed under a press: no drag from a stale index.
+        iv.press.set(None);
         self.select(selected);
     }
 
@@ -399,6 +821,22 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
+        }
+
+        // SAFETY: matches `-setFrameSize:`; forwards to super first. A
+        // `RowList` document view keeps filling the visible height.
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            // SAFETY: same selector and argument type as the override.
+            unsafe {
+                let _: () = msg_send![super(self), setFrameSize: size];
+            }
+            if let Some(list) = self
+                .documentView()
+                .and_then(|view| view.downcast::<RowList>().ok())
+            {
+                list.fit_height(size.height);
+            }
         }
     }
 );
