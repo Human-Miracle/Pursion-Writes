@@ -75,6 +75,33 @@ Stats (⌥⌘I, `stats.rs`): a trailing debounce (0.15 s after the last edit
 or selection change); a document over 64 KB is counted on a background
 thread from a `String` snapshot and results are applied in request order.
 
+Dictation (Edit › Start Dictation (Pursion), ⇧⌘D; `dictation.rs`,
+`dictation/engine.rs`, `dictation/capsule.rs`): `SFSpeechRecognizer`
+(on-device whenever the locale supports it, else Apple's servers after a
+one-time question, `pursion.dictationAllowServer`; locale from Edit ›
+Dictation Language, `pursion.dictationLocale`) fed by an `AVAudioEngine`
+input tap through `SFSpeechAudioBufferRecognitionRequest`s
+(`addsPunctuation`). The recognizer sits behind the `TranscriptSource`
+trait; the self-test uses a fake. A session is a chain of *segments* (one
+recognition task each, tasks stop at ~60 s): a segment ends after a 2 s
+pause with words, at the first short pause after 45 s, or at 50 s; the
+next request takes over the running tap *before* the old one gets
+`endAudio`, so each buffer reaches exactly one request. A final result
+(or an error) starts the next segment too. Finals are committed in
+segment order, one per controller tick (0.25 s): `process_segment(≈200
+UTF-16 units before the caret, raw, VoiceOptions)` (both options off for
+non-English locales) -> `insertText:replacementRange:` at the end of the
+selection, inside an explicit top-level undo group ("Undo Dictation"), so
+it takes the normal edit path (storage delegate -> `Document` ->
+highlighter -> autosave). Partial results only ever show in the capsule
+(bottom centre of the editor, body font, greyed, two lines, pulsing caret-
+blue dot). ⇧⌘D again, Esc and app deactivation stop gracefully (wait up to
+2 s for the last final); note switch (`confirm_replace`), window close /
+quit (`prepare_to_close`) and showing the preview (`Preview::show`) stop at
+once, committing the words heard so far *before* the save. Deactivation
+stops on purpose: speech in another app must not land in the note (as with
+macOS dictation).
+
 Preview (⌘R): `pursion_style::to_html(text)` -> fragment wrapped in a page
 with the preview CSS -> `WKWebView` (the only web view in the app).
 
@@ -124,6 +151,9 @@ All ranges crossing into the app are `Utf16Range` (UTF-16 code units, maps
 | Main (AppKit) | all `NS*` objects, `Document`, `Highlighter`, `Autosaver`, `FuzzyMatcher` | — |
 | `notify` watcher thread | `VaultWatcher` callback | `dispatch2` main-queue async |
 | `pursion-index` thread | `SearchIndex`, `LinkGraph` (`IndexWorker`) | reply callback -> main-queue async |
+| AVFoundation audio thread | the dictation tap block (appends buffers to the current request behind a mutex; no AppKit) | — |
+| Speech result queue (private serial `NSOperationQueue`) | recognition result handler (reduces results to `String`s) | `dictation::deliver` -> main-queue async |
+| arbitrary (TCC replies) | speech / microphone permission callbacks | main-queue async |
 
 Rules:
 

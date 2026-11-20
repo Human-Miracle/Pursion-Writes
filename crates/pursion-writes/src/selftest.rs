@@ -53,6 +53,9 @@ pub fn schedule_from_env() {
         return;
     }
     ANSWERS.with(|a| *a.borrow_mut() = Some(VecDeque::new()));
+    if dictation_only() {
+        return; // Only the dictation scenario (`dictation/selftest.rs`).
+    }
     after(0.1, || with_app(crate::menu_selftest::check_menu));
     after(0.4, || with_app(edit_step));
     after(0.7, || with_app(undo_step));
@@ -65,6 +68,11 @@ pub fn schedule_from_env() {
     after(5.9, || with_app(rename_check_step));
     after(6.2, || with_app(untitled_step));
     after(6.6, || with_app(close_step));
+}
+
+/// `PURSION_SELFTEST=dictation`: run only the dictation scenario.
+pub fn dictation_only() -> bool {
+    std::env::var(ENV_VAR).is_ok_and(|v| v == "dictation")
 }
 
 /// Under the self-test, answers `alert` from the script instead of running

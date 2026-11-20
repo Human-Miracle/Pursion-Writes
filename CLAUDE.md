@@ -122,10 +122,20 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   the Focus/Typewriter interplay (`integration:` and `menu-selftest:`
   lines, `FAIL` = failure; it writes and removes `int-*.md`, then quits).
   `PURSION_SELFTEST=1` also runs the menu dump check.
+- Dictation (`dictation.rs`, `dictation/`): `PURSION_SELFTEST=dictation`
+  with a scratch file runs only the dictation scenario: a fake transcript
+  source on a simulated clock (>60 s session with segment restarts),
+  insertion, one undo step per segment, capsule, ⇧⌘D / Esc, stops on
+  deactivation, note switch (writes `dict-other.md` next to the file),
+  preview and window close (`dictation-selftest:` lines, `FAIL` =
+  failure; the app quits). `PURSION_DICTATION_SNAPSHOT=<png>` also renders
+  the capsule (and `<name>-long.png`, two lines). Real listening needs the
+  bundle (`scripts/bundle.sh`; the usage descriptions are in Info.plist)
+  and a person to grant microphone + speech recognition access.
 - Shortcut map (keep it in sync with `menu_selftest::SHORTCUTS`): File: New
-  ⌘N, Open… ⇧⌘O, Open Folder as Library… ⌥⌘O, Save ⌘S, Close ⌘W. Edit >
-  Find: Find… ⌘F, Find Next ⌘G, Find Previous ⇧⌘G, Use Selection for Find
-  ⌘E. View: Focus Mode ⌘D (Focus On: Sentence / Paragraph),
+  ⌘N, Open… ⇧⌘O, Open Folder as Library… ⌥⌘O, Save ⌘S, Close ⌘W. Edit:
+  Start Dictation (Pursion) ⇧⌘D. Edit > Find: Find… ⌘F, Find Next ⌘G, Find
+  Previous ⇧⌘G, Use Selection for Find ⌘E. View: Focus Mode ⌘D (Focus On: Sentence / Paragraph),
   Typewriter Mode ⌘T, Syntax Highlight submenu, Preview ⌘R, Bigger ⌘= / ⌘+,
   Smaller ⌘−, Actual Size ⌘0, Show Stats ⌥⌘I, Enter Full Screen ⌃⌘F. Go:
   Quick Open ⌘O, Search in Library ⇧⌘F, Toggle Library Sidebar ⇧⌘L.

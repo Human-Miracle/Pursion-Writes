@@ -437,6 +437,7 @@ impl Preview {
 
     /// Renders the document and (once loaded) covers the editor with it.
     pub fn show(&self, app: &AppDelegate) {
+        crate::dictation::preview_will_show();
         let Some(editor) = app.editor() else { return };
         self.visible.set(true);
         self.pending_fraction

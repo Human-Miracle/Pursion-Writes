@@ -167,6 +167,7 @@ define_class!(
         fn will_resign_active(&self, _notification: &NSNotification) {
             // Never pop an alert while the user is switching away.
             self.flush(Prompt::Quiet);
+            crate::dictation::app_resigned();
         }
 
         // SAFETY: signature matches `-applicationShouldHandleReopen:
@@ -446,6 +447,7 @@ impl AppDelegate {
         let initial = self.ivars().initial.borrow_mut().take();
         self.load(initial.unwrap_or_else(Document::new_untitled));
         self.setup_view(&theme);
+        crate::dictation::install(self, &theme);
         start_autosave_timer();
         if let Some(editor) = self.editor() {
             crate::overlay::install(editor);
@@ -537,6 +539,7 @@ impl AppDelegate {
     /// top, writing-mode overlays repainted from scratch, and the preview
     /// (if it is up) showing the new text.
     pub fn load(&self, doc: Document) {
+        crate::dictation::cancel();
         *self.ivars().session.borrow_mut() = Some(Session::new(doc));
         if let Some(editor) = self.editor() {
             // Before the text swap, so the preview renders from the top.
@@ -796,6 +799,7 @@ impl AppDelegate {
     /// that cannot be saved. `anyway` labels the button that discards
     /// ("Close Anyway", "Quit Anyway"). Returns true to go ahead.
     pub fn prepare_to_close(&self, anyway: &str) -> bool {
+        crate::dictation::finish_now();
         if !self.confirm_untitled_edits() {
             return false;
         }
@@ -1022,6 +1026,7 @@ impl AppDelegate {
     /// untitled edits, saves, and offers "Open Anyway" if saving fails.
     /// Returns true to go ahead.
     pub fn confirm_replace(&self) -> bool {
+        crate::dictation::finish_now();
         if !self.confirm_untitled_edits() {
             return false;
         }

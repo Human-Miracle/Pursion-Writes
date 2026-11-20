@@ -10,7 +10,9 @@
 
 #[cfg(target_os = "macos")]
 mod delegate;
-#[allow(dead_code)] // consumed by the dictation controller (wired in a later step)
+#[cfg(target_os = "macos")]
+mod dictation;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // used by `dictation`
 mod dictation_text;
 #[cfg(target_os = "macos")]
 mod editor;
