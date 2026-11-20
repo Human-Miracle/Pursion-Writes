@@ -23,6 +23,8 @@ mod dictation_text;
 #[cfg(target_os = "macos")]
 mod editor;
 #[cfg(target_os = "macos")]
+mod empty_page;
+#[cfg(target_os = "macos")]
 mod focus;
 #[cfg(target_os = "macos")]
 mod fonts;
@@ -41,11 +43,17 @@ mod menu;
 #[cfg(target_os = "macos")]
 mod menu_selftest;
 #[cfg(target_os = "macos")]
+mod onboarding;
+#[cfg(target_os = "macos")]
+mod onboarding_selftest;
+#[cfg(target_os = "macos")]
 mod overlay;
 #[cfg(target_os = "macos")]
 mod palette;
 #[cfg(target_os = "macos")]
 mod pos;
+#[cfg(target_os = "macos")]
+mod prefs;
 #[cfg(target_os = "macos")]
 mod preview;
 #[cfg(target_os = "macos")]
@@ -66,6 +74,8 @@ mod switcher;
 mod text_view;
 #[cfg(target_os = "macos")]
 mod theme;
+#[cfg(target_os = "macos")]
+mod titlebar;
 #[cfg(target_os = "macos")]
 mod typewriter;
 #[cfg(target_os = "macos")]

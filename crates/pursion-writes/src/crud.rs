@@ -750,11 +750,11 @@ pub fn trash(app: &AppDelegate, kind: &RowKind) -> bool {
     if affected {
         // Replace the session: the trashed file has no document any more,
         // so nothing saves (and recreates) it.
-        let doc = next
-            .as_deref()
-            .and_then(|p| Document::open(p).ok())
-            .unwrap_or_else(Document::new_untitled);
-        app.load(doc);
+        // No next note: the empty page, not an untitled document.
+        match next.as_deref().and_then(|p| Document::open(p).ok()) {
+            Some(doc) => app.load(doc),
+            None => app.show_empty_page(),
+        }
     }
     relist(app);
     true

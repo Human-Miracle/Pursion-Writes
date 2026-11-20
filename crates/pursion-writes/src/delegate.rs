@@ -455,6 +455,10 @@ impl AppDelegate {
         self.load(initial.unwrap_or_else(Document::new_untitled));
         self.setup_view(&theme);
         crate::dictation::install(self, &theme);
+        if let (Some(editor), Some(window)) = (self.editor(), self.window()) {
+            crate::empty_page::install(mtm, &editor.scroll_view, &theme, font_size);
+            crate::titlebar::install(self, window, &theme);
+        }
         start_autosave_timer();
         if let Some(editor) = self.editor() {
             crate::overlay::install(editor);
@@ -465,6 +469,7 @@ impl AppDelegate {
         crate::library::schedule_from_env();
         crate::selftest::schedule_from_env();
         crate::integration_selftest::schedule_from_env();
+        crate::onboarding_selftest::schedule_from_env();
         crate::acknowledgements::schedule_from_env();
     }
 
@@ -548,6 +553,7 @@ impl AppDelegate {
     /// (if it is up) showing the new text.
     pub fn load(&self, doc: Document) {
         crate::dictation::cancel();
+        crate::empty_page::hide(self);
         *self.ivars().session.borrow_mut() = Some(Session::new(doc));
         if let Some(editor) = self.editor() {
             // Before the text swap, so the preview renders from the top.
@@ -562,6 +568,14 @@ impl AppDelegate {
         }
         crate::overlay::reset(true);
         crate::library::on_document_loaded(self);
+    }
+
+    /// No note is open (an empty library, or the open note was trashed): an
+    /// empty untitled session behind the calm empty page (`empty_page.rs`),
+    /// which is not editable, so nothing can float outside the library.
+    pub fn show_empty_page(&self) {
+        self.load(Document::new_untitled());
+        crate::empty_page::show(self);
     }
 
     /// Replaces the view's text with the document's, fully restyled, and

@@ -155,6 +155,21 @@ Replacing the library drops the old index worker on a background thread
 (its `Drop` joins after draining). Wiki links and search compare names
 NFC-normalized (`pursion_search::links::fold_name`), so NFD file names
 match.
+First run (`onboarding.rs`): at launch, `PURSION_LIBRARY` (harnesses)
+wins; else the remembered library if it is still a folder; else
+`<Documents>/Pursion Writes`, created when missing by writing the starter
+notes (`src/starter/*.md`, `create_new` writes) into a hidden sibling
+folder and renaming it into place, so a first run is all or nothing and
+never overwrites. When no file argument was opened, the launch note is
+Welcome (first run), else `pursion.lastNote`, else Welcome, else the first
+note, else the empty page (`empty_page.rs`: a non-editable cover over the
+editor; any `load` removes it). Every `NSUserDefaults` access goes through
+`prefs::defaults()` (`PURSION_DEFAULTS_SUITE` for tests). Title-bar
+buttons (`titlebar.rs`): two `NSTitlebarAccessoryViewController`s (left:
+sidebar; right: new note, Quick Open, dictation, preview); a local event
+monitor fades them on keys typed into the editor and wakes them on mouse
+moves; `Dictation::set_state` tints the microphone while listening.
+
 Quick switcher (⌘O): `FuzzyMatcher::match_list(query, rel_paths)` on the
 main thread (fast enough for thousands of paths). Full-text search (⌘⇧F):
 `IndexWorker` request with reply callback.

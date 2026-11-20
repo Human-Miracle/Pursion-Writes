@@ -194,16 +194,23 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
     );
     app.setWindowsMenu(Some(&window_menu));
 
-    // Help: the font licence (Acknowledgements…), implemented by `AppDelegate`.
+    // Help: the guide (the library's keyboard-shortcut note, see
+    // onboarding.rs) and the font licence (Acknowledgements…, implemented
+    // by `AppDelegate`).
     let (help_item, help_menu) = submenu(
         mtm,
         "Help",
-        &[item(
-            mtm,
-            "Acknowledgements…",
-            sel!(showAcknowledgements:),
-            "",
-        )],
+        &[
+            crate::library::menu_item(
+                mtm,
+                &format!("{APP_NAME} Guide"),
+                sel!(showGuide:),
+                "",
+                NSEventModifierFlags::empty(),
+            ),
+            sep(),
+            item(mtm, "Acknowledgements…", sel!(showAcknowledgements:), ""),
+        ],
     );
     app.setHelpMenu(Some(&help_menu));
 

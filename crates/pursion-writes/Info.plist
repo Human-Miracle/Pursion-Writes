@@ -39,6 +39,8 @@
 	<key>ATSApplicationFontsPath</key>
 	<string>fonts</string>
 	<!-- In-app dictation (Edit › Start Dictation (Pursion), dictation.rs). -->
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Pursion Writes keeps your notes as plain Markdown files in Documents › Pursion Writes.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Pursion Writes listens only while dictation is on, so you can speak and it writes.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

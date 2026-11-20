@@ -37,6 +37,27 @@ an unidentified developer (right-click the app and choose Open).
 To regenerate the app icon (`crates/pursion-writes/resources/AppIcon.icns`),
 run `scripts/make-icon.sh`.
 
+## First launch
+
+The first time it opens, Pursion Writes makes a library for you in
+Documents › Pursion Writes (macOS asks once for access to Documents) with a
+few starter notes: `Welcome.md`, `Getting Started/Keyboard Shortcuts.md`,
+`Getting Started/Dictation.md`, and an empty `Projects` folder. Welcome
+opens with the library sidebar showing. Nothing is ever overwritten: if the
+folder already exists it is used as it is. Later launches reopen the last
+library and the last note; if the remembered library folder is gone, the
+app falls back to Documents › Pursion Writes. Help › Pursion Writes Guide
+opens the shortcut note (and writes it again if it was deleted).
+
+Small monochrome buttons in the title bar show the library (left) and
+start a new note, open Quick Open, start dictation and show the preview
+(right); each has a tooltip with its shortcut. They fade while you type and
+come back when you move the pointer; the microphone turns blue while it
+listens. In full screen they hide with the title bar until you point at
+the top of the screen. When no note is open (an empty library, or the open
+note was moved to the Trash) the editor shows a quiet empty page with
+"New Note ⌘N" instead of an untitled document.
+
 ## Features
 
 - **Writing surface.** A single body font (iA Writer Quattro, bundled), a
@@ -198,6 +219,9 @@ the plain `cargo run` binary has no usage descriptions.
 | Enter Full Screen | ⌃⌘F |
 | **Window** | |
 | Minimize | ⌘M |
+| **Help** | |
+| Pursion Writes Guide | Menu only |
+| Acknowledgements… | Menu only |
 
 ## Font
 

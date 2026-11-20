@@ -16,7 +16,7 @@
 
 use std::cell::{Cell, OnceCell};
 
-use objc2_foundation::{NSString, NSUserDefaults};
+use objc2_foundation::NSString;
 
 use crate::fonts::BODY_FONT_SIZE;
 
@@ -53,7 +53,7 @@ pub fn smaller(size: f64) -> f64 {
 
 /// The persisted size, or the default 17 pt when none was saved.
 pub fn stored() -> f64 {
-    let defaults = NSUserDefaults::standardUserDefaults();
+    let defaults = crate::prefs::defaults();
     let key = NSString::from_str(DEFAULTS_KEY);
     if defaults.objectForKey(&key).is_some() {
         clamp(defaults.doubleForKey(&key))
@@ -64,8 +64,7 @@ pub fn stored() -> f64 {
 
 /// Persists `size`.
 pub fn store(size: f64) {
-    NSUserDefaults::standardUserDefaults()
-        .setDouble_forKey(size, &NSString::from_str(DEFAULTS_KEY));
+    crate::prefs::defaults().setDouble_forKey(size, &NSString::from_str(DEFAULTS_KEY));
 }
 
 /// One lazily built `T` per font size, plus a "current" selection. All

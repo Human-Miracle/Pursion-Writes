@@ -64,7 +64,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSCharacterSet, NSNotification, NSNotificationCenter, NSObject, NSRange, NSString,
-    NSStringCompareOptions, NSUserDefaults,
+    NSStringCompareOptions,
 };
 use pursion_style::{FocusUnit, PartOfSpeech, PosSpan, Utf16Range};
 
@@ -335,7 +335,7 @@ pub struct Settings {
 
 impl Settings {
     fn load() -> Self {
-        let defaults = NSUserDefaults::standardUserDefaults();
+        let defaults = crate::prefs::defaults();
         let get = |key: &str| defaults.boolForKey(&NSString::from_str(key));
         let unit = defaults
             .stringForKey(&NSString::from_str(KEY_FOCUS_UNIT))
@@ -354,7 +354,7 @@ impl Settings {
     }
 
     fn save(&self) {
-        let defaults = NSUserDefaults::standardUserDefaults();
+        let defaults = crate::prefs::defaults();
         let set = |key: &str, on: bool| defaults.setBool_forKey(on, &NSString::from_str(key));
         set(KEY_FOCUS, self.focus);
         set(KEY_TYPEWRITER, self.typewriter);

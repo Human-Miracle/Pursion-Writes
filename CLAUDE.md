@@ -152,7 +152,29 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   Typewriter Mode ⌘T, Syntax Highlight submenu, Preview ⌘R, Bigger ⌘= / ⌘+,
   Smaller ⌘−, Actual Size ⌘0, Show Stats ⌥⌘I, Enter Full Screen ⌃⌘F. Go:
   Quick Open ⌘O, Search in Library ⇧⌘F, Toggle Library Sidebar ⇧⌘L.
-  Help: Acknowledgements… (no shortcut; the bundled OFL licence).
+  Help: Pursion Writes Guide (no shortcut; opens the library's
+  `Getting Started/Keyboard Shortcuts.md`, rewriting it if deleted),
+  Acknowledgements… (no shortcut; the bundled OFL licence).
+- First run (`onboarding.rs`, `prefs.rs`, `titlebar.rs`, `empty_page.rs`):
+  without a remembered library (or when it is gone) the app opens
+  `~/Documents/Pursion Writes`, creating it with the starter notes in
+  `src/starter/` (never overwriting); it opens Welcome (first run) or the
+  last note (`pursion.lastNote`), sidebar visible. Any `PURSION_*` harness
+  variable disables that unless `PURSION_DOCUMENTS_DIR` is set, so
+  harnesses never touch a real library. Test overrides:
+  `PURSION_DEFAULTS_SUITE=<name or /abs/path>` (all settings go to that
+  `NSUserDefaults` suite; an absolute path is a plist file) and
+  `PURSION_DOCUMENTS_DIR=<dir>` (instead of `~/Documents`). **Always set
+  both when running any harness**, so the real preferences
+  (`com.pursion.writes`) and Documents stay untouched.
+  `PURSION_ONBOARDING_SELFTEST=fresh` (empty scratch dirs) checks the
+  starter library, Welcome, sidebar, title-bar buttons (fade, mic tint),
+  Help › Guide and the empty states; `=again` (same dirs, second launch)
+  checks nothing was duplicated or overwritten and the last note reopened
+  (`onboarding selftest:` lines, `FAIL` = failure; it quits).
+  `PURSION_ONBOARDING_SNAPSHOTS=<dir>` writes `fresh.png` / `again.png` /
+  `empty.png`; `PURSION_SNAPSHOT_FRAME=1` makes `PURSION_SNAPSHOT` include
+  the title bar.
 - `PURSION_ACKNOWLEDGEMENTS_SNAPSHOT=<png>` opens Help > Acknowledgements…
   at launch and writes that window to the PNG.
 - Startup logs on stderr report the body font and `TextKit 2`. Never call

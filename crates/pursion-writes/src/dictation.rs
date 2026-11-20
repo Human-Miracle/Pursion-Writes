@@ -90,8 +90,7 @@ use objc2_app_kit::{
     NSViewFrameDidChangeNotification, NSWorkspace,
 };
 use objc2_foundation::{
-    NSLocale, NSNotification, NSNotificationCenter, NSObject, NSRange, NSString, NSTimer,
-    NSUserDefaults, NSURL,
+    NSLocale, NSNotification, NSNotificationCenter, NSObject, NSRange, NSString, NSTimer, NSURL,
 };
 
 use crate::delegate::{with_app, AppDelegate};
@@ -647,7 +646,7 @@ fn audio_changed() {
 
 /// The chosen locale identifier (`None`: the system language).
 pub fn stored_locale() -> Option<String> {
-    NSUserDefaults::standardUserDefaults()
+    crate::prefs::defaults()
         .stringForKey(&NSString::from_str(KEY_LOCALE))
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
@@ -676,6 +675,15 @@ impl Dictation {
 
     pub fn state(&self) -> State {
         self.ivars().state.get()
+    }
+
+    /// Every state change goes through here, so the title-bar microphone
+    /// shows when dictation is listening.
+    fn set_state(&self, state: State) {
+        let was = self.ivars().state.replace(state);
+        if (was == State::Listening) != (state == State::Listening) {
+            crate::titlebar::set_listening(state == State::Listening);
+        }
     }
 
     pub fn counters(&self) -> Counters {
@@ -727,14 +735,14 @@ impl Dictation {
             return;
         }
         self.ivars().session.set(self.session() + 1);
-        self.ivars().state.set(State::Authorizing);
+        self.set_state(State::Authorizing);
         if self.ivars().fake.get() {
             self.ivars().english.set(true);
             self.begin_listening(Box::new(selftest::FakeSource));
             return;
         }
         if !engine::usage_descriptions_present() {
-            self.ivars().state.set(State::Idle);
+            self.set_state(State::Idle);
             self.alert(
                 "Dictation needs the Pursion Writes app.",
                 "This copy runs outside the app bundle, so macOS cannot ask for \
@@ -791,7 +799,7 @@ impl Dictation {
                     return;
                 }
                 _ => {
-                    self.ivars().state.set(State::Idle);
+                    self.set_state(State::Idle);
                     self.denied(message, info, url);
                     return;
                 }
@@ -806,14 +814,14 @@ impl Dictation {
         let recognizer = match engine::Recognizer::new(stored_locale().as_deref()) {
             Ok(r) => r,
             Err(why) => {
-                self.ivars().state.set(State::Idle);
+                self.set_state(State::Idle);
                 self.alert("Dictation isn’t available.", &why, &["OK"]);
                 return;
             }
         };
         let on_device = recognizer.supports_on_device();
         if !on_device && !self.allow_server(&recognizer.language_name()) {
-            self.ivars().state.set(State::Idle);
+            self.set_state(State::Idle);
             return;
         }
         if self.state() != State::Authorizing {
@@ -835,7 +843,7 @@ impl Dictation {
     /// Asks once whether speech may go to Apple's servers (remembered when
     /// the user agrees).
     fn allow_server(&self, language: &str) -> bool {
-        let defaults = NSUserDefaults::standardUserDefaults();
+        let defaults = crate::prefs::defaults();
         if defaults.boolForKey(&NSString::from_str(KEY_ALLOW_SERVER)) {
             return true;
         }
@@ -859,12 +867,12 @@ impl Dictation {
         self.ivars().strikes.set(0);
         if let Err(why) = source.start(session) {
             source.cancel();
-            self.ivars().state.set(State::Idle);
+            self.set_state(State::Idle);
             self.alert("Dictation couldn’t start.", &why, &["OK"]);
             return;
         }
         *self.ivars().source.borrow_mut() = Some(source);
-        self.ivars().state.set(State::Listening);
+        self.set_state(State::Listening);
         self.start_timer();
         self.install_escape_monitor();
         self.refresh_capsule();
@@ -1047,7 +1055,7 @@ impl Dictation {
         if self.state() != State::Listening {
             return;
         }
-        self.ivars().state.set(State::Finishing);
+        self.set_state(State::Finishing);
         self.ivars()
             .finish_deadline
             .set(self.now() + FINISH_TIMEOUT_SECONDS);
@@ -1070,7 +1078,7 @@ impl Dictation {
     /// pass), cancels the source, hides the capsule.
     fn drain_and_reset(&self, commit: bool) {
         let state = self.state();
-        self.ivars().state.set(State::Idle);
+        self.set_state(State::Idle);
         // Late events of this session are dropped from now on.
         self.ivars().session.set(self.session() + 1);
         let source = self
@@ -1204,7 +1212,7 @@ impl Dictation {
     }
 
     fn set_language(&self, id: Option<String>) {
-        let defaults = NSUserDefaults::standardUserDefaults();
+        let defaults = crate::prefs::defaults();
         let key = NSString::from_str(KEY_LOCALE);
         match &id {
             Some(id) => {

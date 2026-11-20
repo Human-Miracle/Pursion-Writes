@@ -3,7 +3,9 @@
 //! seconds, default 1). Unlike `screencapture`, this
 //! needs no Screen Recording permission, so agents and CI can verify the UI.
 //!
-//! The caret and the system titlebar are not part of the capture.
+//! The caret and the system titlebar are not part of the capture, unless
+//! `PURSION_SNAPSHOT_FRAME=1` asks for the whole window frame (title bar
+//! and its buttons included; the traffic lights may be missing).
 
 use std::path::PathBuf;
 use std::ptr::NonNull;
@@ -11,7 +13,7 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSView};
+use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSView, NSWindow};
 use objc2_foundation::{NSDictionary, NSString, NSTimer};
 
 use crate::text_view::{PursionTextView, CARET_WIDTH};
@@ -20,6 +22,8 @@ use crate::text_view::{PursionTextView, CARET_WIDTH};
 pub const ENV_VAR: &str = "PURSION_SNAPSHOT";
 /// Optional env var overriding the delay, in seconds.
 pub const DELAY_ENV_VAR: &str = "PURSION_SNAPSHOT_DELAY";
+/// Env var: `1` captures the window frame view (with the title bar).
+pub const FRAME_ENV_VAR: &str = "PURSION_SNAPSHOT_FRAME";
 /// Default delay so the first layout/draw pass has completed.
 const DELAY_SECONDS: f64 = 1.0;
 
@@ -59,12 +63,28 @@ fn capture(mtm: MainThreadMarker, path: &std::path::Path) {
         return;
     }
     let windows = NSApplication::sharedApplication(mtm).windows();
-    let Some(view) = windows.firstObject().and_then(|w| w.contentView()) else {
+    let Some(window) = windows.firstObject() else {
         eprintln!("snapshot: no window to capture");
         return;
     };
-    write_png(&view, path);
+    if std::env::var(FRAME_ENV_VAR).is_ok_and(|v| v == "1") {
+        write_window_png(&window, path);
+    } else if let Some(view) = window.contentView() {
+        write_png(&view, path);
+    }
     log_caret();
+}
+
+/// Renders the whole window frame (title bar included) to a PNG.
+pub fn write_window_png(window: &NSWindow, path: &std::path::Path) -> bool {
+    // SAFETY: the frame view is owned by `window`, which outlives this call.
+    match window.contentView().and_then(|v| unsafe { v.superview() }) {
+        Some(frame) => write_png(&frame, path),
+        None => {
+            eprintln!("snapshot: window has no frame view");
+            false
+        }
+    }
 }
 
 /// Renders `view` to a PNG at `path`. Returns true when written.

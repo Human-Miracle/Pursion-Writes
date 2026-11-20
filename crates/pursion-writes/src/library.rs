@@ -68,6 +68,8 @@ const SIDEBAR_AUTO_HIDE_BELOW: f64 = 900.0;
 const INDENT: f64 = 14.0;
 /// Quiet period after the last file event before the folder is re-listed.
 const SYNC_DELAY: Duration = Duration::from_millis(200);
+/// The one row of an empty library (clicking it starts a note).
+const EMPTY_LIBRARY_ROW: &str = "No notes yet — New Note ⌘N";
 
 // ----- Pure helpers -------------------------------------------------------------
 
@@ -278,6 +280,9 @@ pub(crate) struct Library {
     /// last opened note's.
     pub(crate) last_dir: PathBuf,
     pub(crate) worker: Arc<IndexWorker>,
+    /// The library is the remembered one (not `PURSION_LIBRARY`): the open
+    /// note is remembered too (`pursion.lastNote`).
+    remembered: bool,
     _watcher: Option<VaultWatcher>,
     /// Numbers listings (watcher and main-thread ones share it).
     seq: Arc<AtomicU64>,
@@ -378,6 +383,12 @@ define_class!(
         #[unsafe(method(toggleSidebar:))]
         fn toggle_sidebar_action(&self, _sender: Option<&AnyObject>) {
             with_app(toggle_sidebar);
+        }
+
+        // SAFETY: action-method signature, as above (Help > Pursion Writes Guide).
+        #[unsafe(method(showGuide:))]
+        fn show_guide_action(&self, _sender: Option<&AnyObject>) {
+            with_app(crate::onboarding::show_guide);
         }
 
         // SAFETY: action-method signature, as above (File > New Folder).
@@ -788,31 +799,20 @@ pub fn install_chrome(
     CHROME.with(|c| *c.borrow_mut() = Some(Rc::new(chrome)));
 }
 
-/// Writes `value` under `key` in the standard defaults.
 fn defaults_set_bool(key: &str, value: bool) {
-    objc2_foundation::NSUserDefaults::standardUserDefaults()
-        .setBool_forKey(value, &NSString::from_str(key));
+    crate::prefs::set_bool(key, value);
 }
 
 fn defaults_bool(key: &str) -> Option<bool> {
-    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
-    let key = NSString::from_str(key);
-    defaults
-        .objectForKey(&key)
-        .map(|_| defaults.boolForKey(&key))
+    crate::prefs::bool(key)
 }
 
 fn defaults_string(key: &str) -> Option<String> {
-    objc2_foundation::NSUserDefaults::standardUserDefaults()
-        .stringForKey(&NSString::from_str(key))
-        .map(|s| s.to_string())
+    crate::prefs::string(key)
 }
 
 fn defaults_set_string(key: &str, value: &str) {
-    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
-    let value = NSString::from_str(value);
-    // SAFETY: an NSString is a valid property-list value.
-    unsafe { defaults.setObject_forKey(Some(&value), &NSString::from_str(key)) };
+    crate::prefs::set_string(key, value);
 }
 
 // ----- Sidebar ---------------------------------------------------------------------------
@@ -902,12 +902,16 @@ pub(crate) fn rebuild_sidebar() {
         view_rows.push(Row {
             indent: 0.0,
             glyph: None,
+            // A quiet affordance: clicking it starts a note.
             primary: styled(
-                "No notes yet. ⌘N starts one.",
+                EMPTY_LIBRARY_ROW,
                 &chrome.faces,
                 &colors.dim,
-                &colors.dim,
-                &[],
+                &colors.text,
+                &[(
+                    EMPTY_LIBRARY_ROW.encode_utf16().count() - "New Note ⌘N".encode_utf16().count(),
+                    "New Note".encode_utf16().count(),
+                )],
             ),
             secondary: None,
         });
@@ -930,6 +934,11 @@ pub(crate) fn rebuild_sidebar() {
 /// renames the row inline.
 fn sidebar_click(app: &AppDelegate, index: usize, clicks: isize) {
     let Some(row) = with_lib(|lib| lib.rows.get(index).cloned()).flatten() else {
+        if index == 0 && with_lib(|lib| lib.rows.is_empty()).unwrap_or(false) {
+            // The "No notes yet — New Note" row of an empty library.
+            crate::crud::new_note(app);
+            return;
+        }
         // Empty space: nothing selected, so ⌘N goes to the open note's
         // folder (the context menu there targets the root).
         crate::crud::commit_edit(app);
@@ -1043,6 +1052,7 @@ pub fn open_library(app: &AppDelegate, path: &Path, remember: bool, show: bool) 
             selection: None,
             last_dir,
             worker,
+            remembered: remember,
             _watcher: watcher,
             seq,
             listing_seq: 0,
@@ -1238,6 +1248,14 @@ pub fn on_document_loaded(app: &AppDelegate) {
         if lib.current != new {
             if let Some(path) = &new {
                 lib.selection = Some(RowKind::Note(path.clone()));
+            }
+        }
+        if lib.current != new && lib.remembered {
+            if let Some(path) = &new {
+                defaults_set_string(
+                    crate::onboarding::DEFAULTS_LAST_NOTE,
+                    &path.to_string_lossy(),
+                );
             }
         }
         lib.current = new.clone();
@@ -1455,29 +1473,37 @@ fn follow_wiki(app: &AppDelegate, name: &str, current: Option<&Path>) -> bool {
 
 // ----- Launch ---------------------------------------------------------------------------------------
 
-/// At launch: reopen the remembered library (or `PURSION_LIBRARY`) and
-/// restore the sidebar.
+/// At launch: open `PURSION_LIBRARY` (harnesses), else the remembered
+/// library, else the default one, created with starter notes for a new
+/// user (see `onboarding.rs`); restore the sidebar (visible unless the user
+/// hid it) and, when no file was opened, open a note of the library.
 pub fn restore_on_launch(app: &AppDelegate) {
-    let (path, remembered) = match std::env::var_os(ENV_LIBRARY) {
-        Some(path) => (Some(PathBuf::from(path)), false),
-        None => (defaults_string(DEFAULTS_LIBRARY).map(PathBuf::from), true),
-    };
-    let Some(path) = path.filter(|p| p.is_dir()) else {
-        return;
-    };
-    if !open_library(app, &path, false, false) {
+    if let Some(path) = std::env::var_os(ENV_LIBRARY).map(PathBuf::from) {
+        if path.is_dir() && open_library(app, &path, false, false) {
+            if let Some(chrome) = chrome() {
+                chrome.set_visible(true, false);
+            }
+        }
         return;
     }
+    let remembered = defaults_string(DEFAULTS_LIBRARY).map(PathBuf::from);
+    let Some((path, fresh)) = crate::onboarding::launch_library(remembered) else {
+        return;
+    };
+    if !open_library(app, &path, true, false) {
+        return;
+    }
+    // A new user sees the library; later launches keep their choice.
     let wide = app
         .window()
         .is_some_and(|w| w.frame().size.width >= SIDEBAR_AUTO_HIDE_BELOW);
-    let visible = if remembered {
-        defaults_bool(DEFAULTS_SIDEBAR).unwrap_or(wide)
-    } else {
-        true
-    };
+    let visible = fresh || defaults_bool(DEFAULTS_SIDEBAR).unwrap_or(wide);
     if let Some(chrome) = chrome() {
         chrome.set_visible(visible, false);
+    }
+    // A file argument wins; a harness never opens (and edits) a real note.
+    if app.document_path().is_none() && !crate::prefs::harness_without_documents_override() {
+        crate::onboarding::open_launch_note(app, fresh);
     }
 }
 

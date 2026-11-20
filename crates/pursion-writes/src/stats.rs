@@ -24,7 +24,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSString,
-    NSTimer, NSUserDefaults,
+    NSTimer,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -409,12 +409,12 @@ pub fn initial_visible() -> bool {
     if std::env::var(ENV_VAR).is_ok_and(|v| v == "1") {
         return true;
     }
-    NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str(DEFAULTS_KEY))
+    crate::prefs::defaults().boolForKey(&NSString::from_str(DEFAULTS_KEY))
 }
 
 /// Persists the choice.
 pub fn store_visible(on: bool) {
-    NSUserDefaults::standardUserDefaults().setBool_forKey(on, &NSString::from_str(DEFAULTS_KEY));
+    crate::prefs::defaults().setBool_forKey(on, &NSString::from_str(DEFAULTS_KEY));
 }
 
 #[cfg(test)]
