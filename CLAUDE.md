@@ -156,8 +156,8 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   `Getting Started/Keyboard Shortcuts.md`, rewriting it if deleted),
   Acknowledgements… (no shortcut; the bundled OFL licence).
 - First run (`onboarding.rs`, `prefs.rs`, `titlebar.rs`, `empty_page.rs`):
-  without a remembered library (or when it is gone) the app opens
-  `~/Documents/Pursion Writes`, creating it with the starter notes in
+  without a remembered library (or when it is gone; it stays
+  remembered) the app opens `~/Documents/Pursion Writes`, creating it with the starter notes in
   `src/starter/` (never overwriting); it opens Welcome (first run) or the
   last note (`pursion.lastNote`), sidebar visible. Any `PURSION_*` harness
   variable disables that unless `PURSION_DOCUMENTS_DIR` is set, so

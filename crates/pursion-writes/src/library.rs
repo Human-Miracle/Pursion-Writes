@@ -1487,10 +1487,13 @@ pub fn restore_on_launch(app: &AppDelegate) {
         return;
     }
     let remembered = defaults_string(DEFAULTS_LIBRARY).map(PathBuf::from);
-    let Some((path, fresh)) = crate::onboarding::launch_library(remembered) else {
+    let Some((path, fresh)) = crate::onboarding::launch_library(remembered.clone()) else {
         return;
     };
-    if !open_library(app, &path, true, false) {
+    // A remembered library that is missing (say, on an unplugged drive)
+    // stays remembered: the default library stands in for this launch only.
+    let remember = remembered.as_ref().is_none_or(|r| *r == path);
+    if !open_library(app, &path, remember, false) {
         return;
     }
     // A new user sees the library; later launches keep their choice.

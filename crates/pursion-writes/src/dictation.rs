@@ -729,7 +729,11 @@ impl Dictation {
         }
         let mut blocked = false;
         with_app(|app| {
-            blocked = app.editor().is_none() || app.preview().is_some_and(|p| p.is_visible());
+            // The empty page has no note to write into (the text view is
+            // not editable there), so dictation would listen to nothing.
+            blocked = app.editor().is_none()
+                || app.preview().is_some_and(|p| p.is_visible())
+                || crate::empty_page::is_shown();
         });
         if blocked {
             return;

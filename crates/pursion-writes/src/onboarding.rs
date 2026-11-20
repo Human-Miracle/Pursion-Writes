@@ -2,7 +2,9 @@
 //!
 //! * At launch, when no library is remembered (`pursion.libraryPath`) or
 //!   the remembered folder is gone, the default library
-//!   `~/Documents/Pursion Writes` is used. When that folder does not exist
+//!   `~/Documents/Pursion Writes` is used (a missing remembered folder,
+//!   e.g. on an unplugged drive, stays remembered, so it comes back next
+//!   time it is there). When that folder does not exist
 //!   it is created with a small starter set (`Welcome.md`,
 //!   `Getting Started/Keyboard Shortcuts.md`, `Getting Started/Dictation.md`
 //!   and an empty `Projects` folder). Existing files are never overwritten.
@@ -67,12 +69,23 @@ pub fn write_new(path: &Path, text: &str) -> std::io::Result<bool> {
     }
 }
 
+/// Whether anything (even a broken link) is at `path`. Only "not found"
+/// counts as nothing: any other error (e.g. Documents access denied) is
+/// returned, so the starter set is never moved over something unseen.
+fn something_at(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Creates the library folder `root` with the starter notes, but only when
 /// nothing exists at `root` yet. The notes are written into a hidden
 /// sibling folder first and moved into place in one step, so an interrupted
 /// first run never leaves half a starter set. Returns true when created.
 pub fn create_starter_library(root: &Path) -> std::io::Result<bool> {
-    if std::fs::symlink_metadata(root).is_ok() {
+    if something_at(root)? {
         return Ok(false);
     }
     let parent = root.parent().unwrap_or(Path::new("."));
@@ -94,10 +107,14 @@ pub fn create_starter_library(root: &Path) -> std::io::Result<bool> {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(err);
     }
-    // Someone made the folder meanwhile: keep theirs untouched.
-    if std::fs::symlink_metadata(root).is_ok() {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Ok(false);
+    // Someone made the folder meanwhile (or it can't be checked): keep
+    // theirs untouched.
+    match something_at(root) {
+        Ok(false) => {}
+        other => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return other.map(|_| false);
+        }
     }
     if let Err(err) = std::fs::rename(&staging, root) {
         let _ = std::fs::remove_dir_all(&staging);

@@ -157,7 +157,8 @@ NFC-normalized (`pursion_search::links::fold_name`), so NFD file names
 match.
 First run (`onboarding.rs`): at launch, `PURSION_LIBRARY` (harnesses)
 wins; else the remembered library if it is still a folder; else
-`<Documents>/Pursion Writes`, created when missing by writing the starter
+`<Documents>/Pursion Writes` (a missing remembered library is not
+overwritten in `pursion.libraryPath`, so it returns when it is back), created when missing by writing the starter
 notes (`src/starter/*.md`, `create_new` writes) into a hidden sibling
 folder and renaming it into place, so a first run is all or nothing and
 never overwrites. When no file argument was opened, the launch note is

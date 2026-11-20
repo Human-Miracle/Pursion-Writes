@@ -45,8 +45,9 @@ few starter notes: `Welcome.md`, `Getting Started/Keyboard Shortcuts.md`,
 `Getting Started/Dictation.md`, and an empty `Projects` folder. Welcome
 opens with the library sidebar showing. Nothing is ever overwritten: if the
 folder already exists it is used as it is. Later launches reopen the last
-library and the last note; if the remembered library folder is gone, the
-app falls back to Documents › Pursion Writes. Help › Pursion Writes Guide
+library and the last note; if the remembered library folder is gone (say,
+on an unplugged drive), the app opens Documents › Pursion Writes for that
+launch and goes back to your folder once it is there again. Help › Pursion Writes Guide
 opens the shortcut note (and writes it again if it was deleted).
 
 Small monochrome buttons in the title bar show the library (left) and
