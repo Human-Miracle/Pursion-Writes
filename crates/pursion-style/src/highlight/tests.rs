@@ -786,3 +786,20 @@ fn pathological_lines_stay_fast() {
         }
     }
 }
+
+#[test]
+fn colour_span_and_stray_tags() {
+    assert_eq!(
+        spans_of("a <span style=\"color:#FF0000\">red</span> b"),
+        sp(&[
+            ("<span style=\"color:#FF0000\">", Syntax),
+            ("red", Colored { rgb: 0xFF0000 }),
+            ("</span>", Syntax),
+        ])
+    );
+    // Unterminated or malformed tags are plain text.
+    assert!(spans_of("<span style=\"color:#GG0000\">x</span>")
+        .iter()
+        .all(|(_, k)| !matches!(k, Colored { .. })));
+    assert!(spans_of("<span style=\"color:#00FF00\">no close").is_empty());
+}

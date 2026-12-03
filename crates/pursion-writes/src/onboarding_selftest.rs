@@ -149,8 +149,14 @@ fn check_library_and_chrome() {
     let (buttons, accessories) = titlebar::buttons_for_selftest();
     eprintln!("onboarding selftest: title-bar buttons {buttons:?}");
     check(
-        accessories == 2,
-        "two title-bar accessories (left and right)",
+        accessories == 3,
+        "three title-bar accessories (left, right and the format bar)",
+    );
+    let (bar, shown) = crate::formatbar::buttons_for_selftest();
+    eprintln!("onboarding selftest: format bar {bar:?}");
+    check(
+        shown && bar.len() == 14 && bar.iter().all(|b| b.2 && !b.1.is_empty()),
+        "the format bar shows 14 tools, each with an icon and tooltip",
     );
     let symbols: Vec<&str> = buttons.iter().map(|b| b.0.as_str()).collect();
     check(

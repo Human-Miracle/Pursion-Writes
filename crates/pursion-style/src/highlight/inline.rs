@@ -70,7 +70,11 @@ pub(super) fn scan(line: &str, start: usize, end: usize, ctx: Ctx, out: &mut Vec
                     .or_else(|| try_link(line, i, end, false, ctx, p, out))
                     .unwrap_or(i + 1);
             }
-            b'<' => i = try_autolink(b, i, end, out).unwrap_or(i + 1),
+            b'<' => {
+                i = try_color_tag(b, i, end, out)
+                    .or_else(|| try_autolink(b, i, end, out))
+                    .unwrap_or(i + 1);
+            }
             b'h' => i = try_bare_url(b, i, start, end, out).unwrap_or(i + 1),
             b'|' if ctx.table => {
                 out.push((i, i + 1, SpanKind::Syntax));
@@ -80,6 +84,39 @@ pub(super) fn scan(line: &str, start: usize, end: usize, ctx: Ctx, out: &mut Vec
         }
     }
     process_emphasis(&mut delims, out);
+}
+
+use crate::format::{COLOR_CLOSE, COLOR_OPEN};
+
+/// `<span style="color:#RRGGBB">` (content up to a `</span>` on this line is
+/// `Colored`) or a stray `</span>`. Returns the index after the tag; the
+/// content is scanned on by the caller so emphasis inside colour still works.
+fn try_color_tag(b: &[u8], i: usize, end: usize, out: &mut Vec<RawSpan>) -> Option<usize> {
+    let rest = &b[i..end];
+    if rest.starts_with(COLOR_CLOSE.as_bytes()) {
+        out.push((i, i + COLOR_CLOSE.len(), SpanKind::Syntax));
+        return Some(i + COLOR_CLOSE.len());
+    }
+    let open = COLOR_OPEN.as_bytes();
+    if !rest.starts_with(open) || rest.len() < open.len() + 8 {
+        return None;
+    }
+    let hex = std::str::from_utf8(&rest[open.len()..open.len() + 6]).ok()?;
+    if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rgb = u32::from_str_radix(hex, 16).ok()?;
+    if &rest[open.len() + 6..open.len() + 8] != b"\">" {
+        return None;
+    }
+    let content = i + open.len() + 8;
+    let close = b[content..end]
+        .windows(COLOR_CLOSE.len())
+        .position(|w| w == COLOR_CLOSE.as_bytes())?
+        + content;
+    out.push((i, content, SpanKind::Syntax));
+    out.push((content, close, SpanKind::Colored { rgb }));
+    Some(content)
 }
 
 /// A backslash escape (`\` + ASCII punctuation) at `i`.

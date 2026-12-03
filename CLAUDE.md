@@ -142,6 +142,18 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   bundle (`scripts/bundle.sh`; the usage descriptions are in Info.plist)
   and a person to grant microphone + speech recognition access.
   The scenario is re-runnable on the same scratch file.
+- Formatting (`format_cmds.rs`, `format_selftest.rs`; pure logic in
+  `pursion-style` `format.rs` / `paste.rs`): the Format menu acts through
+  the text view (`applyFormat:` / `applyColor:`, item tags), Return / Tab
+  continue and nest lists, a click on `[ ]` ticks it, ⌘V turns pasted HTML
+  into Markdown (`html_to_markdown`; editor copies with `white-space: pre`
+  stay plain), Paste as Plain Text ⌥⇧⌘V. Text colour is stored as
+  `<span style="color:#RRGGBB">` (`SpanKind::Colored`). `formatbar.rs`
+  docks the tools as a bottom title-bar accessory (never fades; Format >
+  Hide Format Bar, `pursion.formatBar`). Pinned notes
+  (`pursion.pinnedNotes`) are listed first in the sidebar.
+  `PURSION_FORMAT_SELFTEST=1 <scratch file>` drives these through the real
+  view (`format selftest:` lines, `FAIL` = failure; the app quits).
 - Shortcut map (keep it in sync with `menu_selftest::SHORTCUTS`): File: New
   Note ⌘N, New Folder ⇧⌘N, Open… ⇧⌘O, Open Folder as Library… ⌥⌘O,
   Rename… (none), Save ⌘S, Close ⌘W. Sidebar (when it has the keyboard):
@@ -150,7 +162,11 @@ cargo run -p pursion-writes          # the app (bundle packaging comes later)
   Find: Find… ⌘F, Find Next ⌘G, Find Previous ⇧⌘G, Use Selection for Find
   ⌘E. View: Focus Mode ⌘D (Focus On: Sentence / Paragraph),
   Typewriter Mode ⌘T, Syntax Highlight submenu, Preview ⌘R, Bigger ⌘= / ⌘+,
-  Smaller ⌘−, Actual Size ⌘0, Show Stats ⌥⌘I, Enter Full Screen ⌃⌘F. Go:
+  Smaller ⌘−, Actual Size ⌘0, Show Stats ⌥⌘I, Enter Full Screen ⌃⌘F. Format:
+  Title ⇧⌘T, Heading ⇧⌘H, Subheading ⇧⌘J, Body ⇧⌘B, Monospaced ⇧⌘M, Bulleted
+  ⇧⌘8, Numbered ⇧⌘9, Checklist ⇧⌘7, Block Quote ⌘', Bold ⌘B, Italic ⌘I,
+  Strikethrough ⇧⌘X, Code ⇧⌘E, Indent ⌘], Outdent ⌘[, Insert Table ⌥⌘T, Text
+  Color submenu. Go:
   Quick Open ⌘O, Search in Library ⇧⌘F, Toggle Library Sidebar ⇧⌘L.
   Help: Pursion Writes Guide (no shortcut; opens the library's
   `Getting Started/Keyboard Shortcuts.md`, rewriting it if deleted),

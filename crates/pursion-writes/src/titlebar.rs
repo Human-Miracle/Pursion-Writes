@@ -139,7 +139,7 @@ thread_local! {
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
 }
 
-fn symbol(name: &str, label: &str) -> Option<Retained<NSImage>> {
+pub(crate) fn symbol(name: &str, label: &str) -> Option<Retained<NSImage>> {
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(name),
         Some(&NSString::from_str(label)),

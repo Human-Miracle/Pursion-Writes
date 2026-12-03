@@ -44,6 +44,23 @@ pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Edit > Find", "Find Previous", "⇧⌘G"),
     ("Edit > Find", "Use Selection for Find", "⌘E"),
     ("Edit", "Start Dictation (Pursion)", "⇧⌘D"),
+    ("Edit", "Paste as Plain Text", "⌥⇧⌘V"),
+    ("Format", "Title", "⇧⌘T"),
+    ("Format", "Heading", "⇧⌘H"),
+    ("Format", "Subheading", "⇧⌘J"),
+    ("Format", "Body", "⇧⌘B"),
+    ("Format", "Monospaced", "⇧⌘M"),
+    ("Format", "Bulleted List", "⇧⌘8"),
+    ("Format", "Numbered List", "⇧⌘9"),
+    ("Format", "Checklist", "⇧⌘7"),
+    ("Format", "Block Quote", "⌘'"),
+    ("Format", "Bold", "⌘B"),
+    ("Format", "Italic", "⌘I"),
+    ("Format", "Strikethrough", "⇧⌘X"),
+    ("Format", "Code", "⇧⌘E"),
+    ("Format", "Indent", "⌘]"),
+    ("Format", "Outdent", "⌘["),
+    ("Format", "Insert Table", "⌥⌘T"),
     ("View", "Focus Mode", "⌘D"),
     ("View", "Typewriter Mode", "⌘T"),
     ("View", "Preview", "⌘R"),
@@ -79,7 +96,7 @@ const APPKIT_ADDED: &[(&str, &str, &str)] = &[
 ];
 
 /// Menus whose shortcuts must all come from the map.
-const OWNED_MENUS: &[&str] = &["File", "View", "Go"];
+const OWNED_MENUS: &[&str] = &["File", "Format", "View", "Go"];
 
 fn check(ok: bool, what: &str) {
     eprintln!("menu-selftest: {what}: {}", if ok { "ok" } else { "FAIL" });
@@ -172,6 +189,7 @@ pub fn check_menu(app: &AppDelegate) {
                 crate::APP_NAME,
                 "File",
                 "Edit",
+                "Format",
                 "View",
                 "Go",
                 "Window",

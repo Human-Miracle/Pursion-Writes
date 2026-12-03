@@ -142,6 +142,15 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
             item(mtm, "Cut", sel!(cut:), "x"),
             item(mtm, "Copy", sel!(copy:), "c"),
             item(mtm, "Paste", sel!(paste:), "v"),
+            item_with_modifiers(
+                mtm,
+                "Paste as Plain Text",
+                sel!(pasteAsPlainText:),
+                "v",
+                NSEventModifierFlags::Command
+                    | NSEventModifierFlags::Option
+                    | NSEventModifierFlags::Shift,
+            ),
             item(mtm, "Select All", sel!(selectAll:), "a"),
             sep(),
             find,
@@ -151,6 +160,8 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         .chain(crate::dictation::menu_items(mtm))
         .collect::<Vec<_>>(),
     );
+
+    let format_item = format_menu(mtm);
 
     // View: the writing modes (Focus, Typewriter, Syntax Highlight; their
     // items target the overlay controller, see overlay.rs), then preview,
@@ -219,6 +230,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         app_item,
         file_item,
         edit_item,
+        format_item,
         view_item,
         crate::library::go_menu(mtm),
         window_item,
@@ -227,4 +239,94 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) -> Retained<N
         main.addItem(&top);
     }
     main
+}
+
+/// A Format item: `applyFormat:` with `tag`, travelling the responder chain
+/// to the text view.
+fn format_entry(
+    mtm: MainThreadMarker,
+    title: &str,
+    key: &str,
+    mask: NSEventModifierFlags,
+    tag: isize,
+) -> Retained<NSMenuItem> {
+    let i = item_with_modifiers(mtm, title, sel!(applyFormat:), key, mask);
+    i.setTag(tag);
+    i
+}
+
+/// Paragraph styles (Title ... Block Quote). Fresh items on every call: an
+/// item belongs to one menu only (the Format menu and the format bar's
+/// "Aa" pop-up each build their own).
+pub(crate) fn style_menu_items(mtm: MainThreadMarker) -> Vec<Retained<NSMenuItem>> {
+    use crate::format_cmds::*;
+    let cmd = NSEventModifierFlags::Command;
+    // Shifted letters are upper-case keys with ⌘ only (see menu_selftest).
+    vec![
+        format_entry(mtm, "Title", "T", cmd, TAG_TITLE),
+        format_entry(mtm, "Heading", "H", cmd, TAG_HEADING),
+        format_entry(mtm, "Subheading", "J", cmd, TAG_SUBHEADING),
+        format_entry(mtm, "Body", "B", cmd, TAG_BODY),
+        format_entry(mtm, "Monospaced", "M", cmd, TAG_MONOSPACED),
+        format_entry(mtm, "Block Quote", "'", cmd, TAG_QUOTE),
+    ]
+}
+
+/// Text colours: Default, then the swatches (`applyColor:`).
+pub(crate) fn color_menu_items(mtm: MainThreadMarker) -> Vec<Retained<NSMenuItem>> {
+    use crate::format_cmds::{COLORS, COLOR_TAG_BASE};
+    let mut colors = vec![{
+        let i = item(mtm, "Default", sel!(applyColor:), "");
+        i.setTag(COLOR_TAG_BASE);
+        i
+    }];
+    for (n, (title, _)) in COLORS.iter().enumerate() {
+        let i = item(mtm, title, sel!(applyColor:), "");
+        i.setTag(COLOR_TAG_BASE + 1 + n as isize);
+        colors.push(i);
+    }
+    colors
+}
+
+/// The Format menu: paragraph styles, inline marks, lists, table and colour.
+/// Its items travel the responder chain to the text view
+/// (`applyFormat:` / `applyColor:`, told apart by the item's tag).
+fn format_menu(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    use crate::format_cmds::*;
+    let cmd = NSEventModifierFlags::Command;
+    let cmd_shift = cmd | NSEventModifierFlags::Shift;
+    let cmd_opt = cmd | NSEventModifierFlags::Option;
+    let entry = |title: &str, key: &str, mask: NSEventModifierFlags, tag: isize| {
+        format_entry(mtm, title, key, mask, tag)
+    };
+    let sep = || NSMenuItem::separatorItem(mtm);
+    let (color_item, _) = submenu(mtm, "Text Color", &color_menu_items(mtm));
+    let mut items = style_menu_items(mtm);
+    // Block Quote sits with the lists in the menu.
+    let quote = items.pop();
+    items.push(sep());
+    items.extend([
+        entry("Bulleted List", "8", cmd_shift, TAG_BULLETED),
+        entry("Numbered List", "9", cmd_shift, TAG_NUMBERED),
+        entry("Checklist", "7", cmd_shift, TAG_CHECKLIST),
+    ]);
+    items.extend(quote);
+    items.extend([
+        sep(),
+        entry("Bold", "b", cmd, TAG_BOLD),
+        entry("Italic", "i", cmd, TAG_ITALIC),
+        entry("Strikethrough", "X", cmd, TAG_STRIKE),
+        entry("Code", "E", cmd, TAG_CODE),
+        color_item,
+        sep(),
+        entry("Indent", "]", cmd, TAG_INDENT),
+        entry("Outdent", "[", cmd, TAG_OUTDENT),
+        sep(),
+        entry("Insert Table", "t", cmd_opt, TAG_TABLE),
+        crate::formatbar::image_item(mtm),
+        sep(),
+        crate::formatbar::toggle_item(mtm),
+    ]);
+    let (top, _) = submenu(mtm, "Format", &items);
+    top
 }

@@ -165,6 +165,17 @@ impl Styler {
                         );
                     }
                 }
+                SpanKind::Colored { rgb } => {
+                    let color = crate::theme::srgb(rgb, 1.0);
+                    // SAFETY: AppKit-exported key mapped to an NSColor.
+                    unsafe {
+                        storage.addAttribute_value_range(
+                            NSForegroundColorAttributeName,
+                            &color,
+                            range,
+                        );
+                    }
+                }
                 // Same font, same colour: the greyed delimiters around them
                 // are what sets these apart (design token: no code/quote
                 // background).

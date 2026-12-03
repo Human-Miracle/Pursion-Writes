@@ -158,13 +158,34 @@ pub fn launch_note(
 
 // ----- Launch -----------------------------------------------------------------------
 
+/// True for paths macOS may delete on its own (`/tmp`, `/var/folders`, ...).
+pub fn is_temporary_path(path: &Path) -> bool {
+    [
+        "/tmp",
+        "/private/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ]
+    .iter()
+    .any(|t| path.starts_with(t))
+}
+
 /// The library to open at launch and whether it was just created: the
 /// remembered one if it still exists, else the default library (created
 /// with the starter notes when missing). `None` leaves the app without a
 /// library (a harness run, or the folder could not be made).
 pub fn launch_library(remembered: Option<PathBuf>) -> Option<(PathBuf, bool)> {
     if let Some(path) = remembered {
-        if path.is_dir() {
+        // A library in a temporary folder is wiped by macOS; never keep notes
+        // there. Harness runs (suite / documents override) use scratch dirs.
+        let real_user = std::env::var_os(prefs::ENV_DEFAULTS_SUITE).is_none()
+            && std::env::var_os(prefs::ENV_DOCUMENTS_DIR).is_none();
+        if real_user && is_temporary_path(&path) {
+            eprintln!(
+                "{APP_NAME}: library {} is in a temporary folder; using the default library",
+                path.display()
+            );
+        } else if path.is_dir() {
             return Some((path, false));
         }
         eprintln!(

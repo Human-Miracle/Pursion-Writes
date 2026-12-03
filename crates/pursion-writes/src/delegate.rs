@@ -458,6 +458,7 @@ impl AppDelegate {
         if let (Some(editor), Some(window)) = (self.editor(), self.window()) {
             crate::empty_page::install(mtm, &editor.scroll_view, &theme, font_size);
             crate::titlebar::install(self, window, &theme);
+            crate::formatbar::install(self, window, &theme);
         }
         start_autosave_timer();
         if let Some(editor) = self.editor() {
@@ -468,6 +469,7 @@ impl AppDelegate {
         crate::snapshot::schedule_from_env();
         crate::library::schedule_from_env();
         crate::selftest::schedule_from_env();
+        crate::format_selftest::schedule_from_env();
         crate::integration_selftest::schedule_from_env();
         crate::onboarding_selftest::schedule_from_env();
         crate::acknowledgements::schedule_from_env();

@@ -386,6 +386,7 @@ fn open_doc_inside(app: &AppDelegate, path: &Path) -> bool {
 /// `notes` = the notes that were at or under `from`): index, expanded
 /// folders, selection, the open document, then a fresh listing.
 fn after_move(app: &AppDelegate, from: &Path, to: &Path, notes: Vec<PathBuf>) {
+    crate::library::rebase_pins(from, to);
     let worker = with_lib(|lib| {
         if let Some(dir) = rebase(&lib.last_dir, from, to) {
             lib.last_dir = dir;
@@ -912,6 +913,7 @@ pub enum Command {
     Rename,
     Trash,
     Reveal,
+    TogglePin,
 }
 
 /// The context menu for a right-click on sidebar row `row` (`None`: empty
@@ -939,6 +941,11 @@ pub fn context_menu(row: Option<usize>) -> Option<Retained<NSMenu>> {
     ));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     if kind.is_some() {
+        if let Some(RowKind::Note(path)) = &kind {
+            let pinned = with_lib(|lib| lib.pinned.contains(path)).unwrap_or(false);
+            let title = if pinned { "Unpin" } else { "Pin to Top" };
+            menu.addItem(&menu_item(mtm, title, sel!(togglePinItem:), "", none));
+        }
         menu.addItem(&menu_item(mtm, "Rename", sel!(renameItem:), "", none));
         menu.addItem(&menu_item(mtm, "Move to Trash", sel!(trashItem:), "", none));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -975,6 +982,11 @@ pub fn menu_command(app: &AppDelegate, command: Command) {
         Command::Trash => {
             if let Some(kind) = kind {
                 trash(app, &kind);
+            }
+        }
+        Command::TogglePin => {
+            if let Some(RowKind::Note(path)) = kind {
+                crate::library::toggle_pin(&path);
             }
         }
         Command::Reveal => {

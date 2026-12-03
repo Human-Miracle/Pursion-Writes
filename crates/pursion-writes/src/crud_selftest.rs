@@ -39,7 +39,7 @@ pub fn schedule_from_env() {
     if std::env::var_os(ENV_VAR).is_none() {
         return;
     }
-    let steps: [fn(&AppDelegate); 12] = [
+    let steps: [fn(&AppDelegate); 13] = [
         step_create_folder,
         step_create_note,
         step_invalid_names,
@@ -51,6 +51,7 @@ pub fn schedule_from_env() {
         step_trash_open_folder,
         step_after_trash,
         step_guards,
+        step_pin,
         step_finish,
     ];
     for (i, step) in steps.into_iter().enumerate() {
@@ -393,6 +394,7 @@ fn step_tree_survives_refresh(app: &AppDelegate) {
         menu == [
             "New Note",
             "New Folder",
+            "Pin to Top",
             "Rename",
             "Move to Trash",
             "Reveal in Finder",
@@ -676,6 +678,35 @@ fn step_guards(app: &AppDelegate) {
 
 fn crud_vault() -> Option<pursion_core::Vault> {
     with_lib(|lib| lib.vault.clone())
+}
+
+/// Pinned notes: listed first, once, and gone again after unpinning.
+fn step_pin(_app: &AppDelegate) {
+    let Some(note) = with_lib(|lib| {
+        lib.entries
+            .last()
+            .map(|e| (e.path.clone(), e.title.clone()))
+    })
+    .flatten() else {
+        check(false, "a note to pin");
+        return;
+    };
+    check(library::toggle_pin(&note.0), "pinning reports pinned");
+    let rows = library::sidebar_rows_for_selftest();
+    check(
+        rows.first()
+            .is_some_and(|r| r.1 == note.1 && r.0 == 0 && !r.2),
+        "the pinned note is the first row",
+    );
+    check(
+        rows.iter().filter(|r| r.1 == note.1).count() == 1,
+        "and is listed once",
+    );
+    check(!library::toggle_pin(&note.0), "unpinning reports unpinned");
+    check(
+        with_lib(|lib| lib.rows.iter().all(|r| !r.pinned)).unwrap_or(false),
+        "no pinned rows are left",
+    );
 }
 
 fn step_finish(app: &AppDelegate) {

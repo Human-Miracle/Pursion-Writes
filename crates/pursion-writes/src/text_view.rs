@@ -19,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSColor, NSEvent, NSEventModifierFlags, NSResponder, NSText, NSTextInputClient,
+    NSColor, NSEvent, NSEventModifierFlags, NSMenuItem, NSResponder, NSText, NSTextInputClient,
     NSTextInsertionIndicator, NSTextStorage, NSTextView, NSView,
 };
 use objc2_foundation::{NSObject, NSRange, NSRect};
@@ -44,10 +44,19 @@ define_class!(
         // follows it instead of moving the caret; everything else goes to super.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            if event.modifierFlags().contains(NSEventModifierFlags::Command) {
-                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let flags = event.modifierFlags();
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            if flags.contains(NSEventModifierFlags::Command) {
                 let index = self.characterIndexForInsertionAtPoint(point);
                 if crate::library::command_click(index) {
+                    return;
+                }
+            } else if event.clickCount() == 1
+                && !flags.intersects(NSEventModifierFlags::Shift | NSEventModifierFlags::Option)
+            {
+                // A click on a task's [ ] / [x] ticks it.
+                let index = self.characterIndexForInsertionAtPoint(point);
+                if crate::format_cmds::click_checkbox(self, index) {
                     return;
                 }
             }
@@ -55,6 +64,67 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), mouseDown: event];
             }
+        }
+
+        // SAFETY: matches `-insertNewline:(id)`.
+        #[unsafe(method(insertNewline:))]
+        fn insert_newline(&self, sender: Option<&AnyObject>) {
+            if crate::format_cmds::return_key(self) {
+                return;
+            }
+            // SAFETY: forwards the same selector and argument type to super.
+            unsafe {
+                let _: () = msg_send![super(self), insertNewline: sender];
+            }
+        }
+
+        // SAFETY: matches `-insertTab:(id)`.
+        #[unsafe(method(insertTab:))]
+        fn insert_tab(&self, sender: Option<&AnyObject>) {
+            if crate::format_cmds::tab_key(self, false) {
+                return;
+            }
+            // SAFETY: forwards the same selector and argument type to super.
+            unsafe {
+                let _: () = msg_send![super(self), insertTab: sender];
+            }
+        }
+
+        // SAFETY: matches `-insertBacktab:(id)`.
+        #[unsafe(method(insertBacktab:))]
+        fn insert_backtab(&self, sender: Option<&AnyObject>) {
+            if crate::format_cmds::tab_key(self, true) {
+                return;
+            }
+            // SAFETY: forwards the same selector and argument type to super.
+            unsafe {
+                let _: () = msg_send![super(self), insertBacktab: sender];
+            }
+        }
+
+        // SAFETY: matches `-paste:(id)`. Rich pasteboard content is turned
+        // into Markdown first; anything else is AppKit's plain paste.
+        #[unsafe(method(paste:))]
+        fn paste(&self, sender: Option<&AnyObject>) {
+            if crate::format_cmds::paste(self) {
+                return;
+            }
+            // SAFETY: forwards the same selector and argument type to super.
+            unsafe {
+                let _: () = msg_send![super(self), paste: sender];
+            }
+        }
+
+        // SAFETY: matches an action method taking the sending menu item.
+        #[unsafe(method(applyFormat:))]
+        fn apply_format(&self, sender: &NSMenuItem) {
+            crate::format_cmds::run_format(self, sender.tag());
+        }
+
+        // SAFETY: matches an action method taking the sending menu item.
+        #[unsafe(method(applyColor:))]
+        fn apply_color(&self, sender: &NSMenuItem) {
+            crate::format_cmds::run_color(self, sender.tag());
         }
 
         // SAFETY: matches `-drawInsertionPointInRect:(NSRect)

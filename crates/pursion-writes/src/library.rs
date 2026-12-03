@@ -87,16 +87,20 @@ pub struct TreeRow {
     pub kind: RowKind,
     pub name: String,
     pub depth: usize,
+    /// A pinned note, listed above the tree.
+    pub pinned: bool,
 }
 
 /// Flattens `entries` (notes) and `folders` (every folder, so empty ones
 /// show too) into the visible sidebar rows: at each level folders first,
 /// then notes, both sorted by name (case-insensitive). A folder's children
-/// are listed only when its relative path is in `expanded`.
+/// are listed only when its relative path is in `expanded`. Pinned notes
+/// (`pinned`, in pin order) come first and are not repeated in the tree.
 pub fn build_rows(
     entries: &[VaultEntry],
     folders: &[FolderEntry],
     expanded: &HashSet<PathBuf>,
+    pinned: &[PathBuf],
 ) -> Vec<TreeRow> {
     #[derive(Default)]
     struct Dir<'a> {
@@ -121,7 +125,8 @@ pub fn build_rows(
             dir = up;
         }
     }
-    for entry in entries {
+    let is_pinned = |e: &VaultEntry| pinned.contains(&e.path);
+    for entry in entries.iter().filter(|e| !is_pinned(e)) {
         let parent = entry
             .rel_path
             .parent()
@@ -149,6 +154,7 @@ pub fn build_rows(
                 kind: RowKind::Folder(rel.clone()),
                 name: name.clone(),
                 depth,
+                pinned: false,
             });
             if expanded.contains(&rel) {
                 emit(&rel, depth + 1, dirs, expanded, out);
@@ -161,10 +167,20 @@ pub fn build_rows(
                 kind: RowKind::Note(entry.path.clone()),
                 name: entry.title.clone(),
                 depth,
+                pinned: false,
             });
         }
     }
-    let mut out = Vec::new();
+    let mut out: Vec<TreeRow> = pinned
+        .iter()
+        .filter_map(|p| entries.iter().find(|e| &e.path == p))
+        .map(|e| TreeRow {
+            kind: RowKind::Note(e.path.clone()),
+            name: e.title.clone(),
+            depth: 0,
+            pinned: true,
+        })
+        .collect();
     emit(Path::new(""), 0, &dirs, expanded, &mut out);
     out
 }
@@ -276,6 +292,8 @@ pub(crate) struct Library {
     /// The highlighted sidebar row (a folder or a note). It follows the open
     /// note when that changes, and survives re-listings.
     pub(crate) selection: Option<RowKind>,
+    /// Pinned notes (absolute paths, in pin order), shown above the tree.
+    pub(crate) pinned: Vec<PathBuf>,
     /// Folder (absolute) a new note goes into when nothing is selected: the
     /// last opened note's.
     pub(crate) last_dir: PathBuf,
@@ -429,6 +447,11 @@ define_class!(
         #[unsafe(method(trashItem:))]
         fn trash_item_action(&self, _sender: Option<&AnyObject>) {
             with_app(|app| crate::crud::menu_command(app, crate::crud::Command::Trash));
+        }
+
+        #[unsafe(method(togglePinItem:))]
+        fn toggle_pin_action(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| crate::crud::menu_command(app, crate::crud::Command::TogglePin));
         }
 
         #[unsafe(method(revealItem:))]
@@ -815,6 +838,62 @@ fn defaults_set_string(key: &str, value: &str) {
     crate::prefs::set_string(key, value);
 }
 
+const DEFAULTS_PINNED: &str = "pursion.pinnedNotes";
+
+/// The pinned notes, stored as one path per line.
+fn load_pins() -> Vec<PathBuf> {
+    defaults_string(DEFAULTS_PINNED)
+        .map(|s| {
+            s.lines()
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn store_pins(pins: &[PathBuf]) {
+    let joined: Vec<String> = pins
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    defaults_set_string(DEFAULTS_PINNED, &joined.join("\n"));
+}
+
+/// Pins or unpins the note at `path`; returns whether it is pinned now.
+pub(crate) fn toggle_pin(path: &Path) -> bool {
+    let now = with_lib(|lib| {
+        let was = lib.pinned.iter().position(|p| p == path);
+        match was {
+            Some(i) => {
+                lib.pinned.remove(i);
+            }
+            None => lib.pinned.push(path.to_path_buf()),
+        }
+        store_pins(&lib.pinned);
+        was.is_none()
+    })
+    .unwrap_or(false);
+    rebuild_sidebar();
+    now
+}
+
+/// Keeps pins on notes that were renamed or moved from `from` to `to`.
+pub(crate) fn rebase_pins(from: &Path, to: &Path) {
+    with_lib(|lib| {
+        let mut changed = false;
+        for p in &mut lib.pinned {
+            if let Ok(rest) = p.strip_prefix(from) {
+                *p = to.join(rest);
+                changed = true;
+            }
+        }
+        if changed {
+            store_pins(&lib.pinned);
+        }
+    });
+}
+
 // ----- Sidebar ---------------------------------------------------------------------------
 
 /// Redraws the sidebar rows from the library state.
@@ -837,7 +916,7 @@ pub(crate) fn rebuild_sidebar() {
     chrome.stale.set(false);
     chrome.rebuild_pending.set(false);
     let Some((rows, expanded, current, name, empty)) = with_lib(|lib| {
-        lib.rows = build_rows(&lib.entries, &lib.folders, &lib.expanded);
+        lib.rows = build_rows(&lib.entries, &lib.folders, &lib.expanded, &lib.pinned);
         // The selection, else the open note.
         let selected = lib
             .selection
@@ -862,6 +941,7 @@ pub(crate) fn rebuild_sidebar() {
     let mut selected = None;
     let glyph = |g: &str| styled(g, &chrome.faces, &colors.dim, &colors.dim, &[]);
     let (open_glyph, closed_glyph) = (glyph("▾"), glyph("▸"));
+    let pin_glyph = glyph("◆");
     let mut names = chrome.names.borrow_mut();
     if names.len() > 2 * rows.len() + 256 {
         names.clear(); // renamed / deleted notes: drop old titles
@@ -881,6 +961,7 @@ pub(crate) fn rebuild_sidebar() {
                         runs(&[]),
                     )
                 }
+                RowKind::Note(_) if row.pinned => (Some(pin_glyph.clone()), runs(&[])),
                 RowKind::Note(_) => (None, runs(&[])),
             };
             let primary = names
@@ -1050,6 +1131,7 @@ pub fn open_library(app: &AppDelegate, path: &Path, remember: bool, show: bool) 
             rows: Vec::new(),
             current: None,
             selection: None,
+            pinned: load_pins(),
             last_dir,
             worker,
             remembered: remember,
@@ -1573,7 +1655,7 @@ mod tests {
 
     #[test]
     fn rows_list_folders_first_then_notes_sorted() {
-        let rows = build_rows(&sample(), &[], &HashSet::new());
+        let rows = build_rows(&sample(), &[], &HashSet::new(), &[]);
         let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["Journal", "Projects", "alpha", "Zeta"]);
         assert!(matches!(rows[0].kind, RowKind::Folder(_)));
@@ -1584,7 +1666,7 @@ mod tests {
     fn expanded_folders_show_children_nested() {
         let expanded: HashSet<PathBuf> =
             [PathBuf::from("Projects"), PathBuf::from("Projects/old")].into();
-        let rows = build_rows(&sample(), &[], &expanded);
+        let rows = build_rows(&sample(), &[], &expanded, &[]);
         let shape: Vec<_> = rows.iter().map(|r| (r.depth, r.name.as_str())).collect();
         assert_eq!(
             shape,
@@ -1620,11 +1702,11 @@ mod tests {
             folder("Projects/old"),
             folder("Projects/new empty"),
         ];
-        let rows = build_rows(&sample(), &folders, &HashSet::new());
+        let rows = build_rows(&sample(), &folders, &HashSet::new(), &[]);
         let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["Empty", "Journal", "Projects", "alpha", "Zeta"]);
         let expanded: HashSet<PathBuf> = [PathBuf::from("Projects")].into();
-        let rows = build_rows(&sample(), &folders, &expanded);
+        let rows = build_rows(&sample(), &folders, &expanded, &[]);
         let shape: Vec<_> = rows.iter().map(|r| (r.depth, r.name.as_str())).collect();
         assert_eq!(
             shape,
@@ -1646,8 +1728,26 @@ mod tests {
     }
 
     #[test]
+    fn pinned_notes_come_first_and_leave_the_tree() {
+        let entries = sample();
+        let pin = entries.last().map(|e| e.path.clone()).unwrap();
+        let rows = build_rows(&entries, &[], &HashSet::new(), std::slice::from_ref(&pin));
+        assert_eq!(rows[0].kind, RowKind::Note(pin.clone()));
+        assert!(rows[0].pinned && rows[0].depth == 0);
+        let count = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Note(pin.clone()))
+            .count();
+        assert_eq!(count, 1, "listed once");
+        assert!(rows[1..].iter().all(|r| !r.pinned));
+        // A pin for a note that no longer exists is ignored.
+        let rows = build_rows(&entries, &[], &HashSet::new(), &[PathBuf::from("/gone.md")]);
+        assert!(rows.iter().all(|r| !r.pinned));
+    }
+
+    #[test]
     fn folders_alone_build_rows() {
-        let rows = build_rows(&[], &[folder("a"), folder("a/b")], &HashSet::new());
+        let rows = build_rows(&[], &[folder("a"), folder("a/b")], &HashSet::new(), &[]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, RowKind::Folder(PathBuf::from("a")));
     }
@@ -1674,7 +1774,7 @@ mod tests {
     #[test]
     fn collapsed_ancestor_hides_expanded_child() {
         let expanded: HashSet<PathBuf> = [PathBuf::from("Projects/old")].into();
-        let rows = build_rows(&sample(), &[], &expanded);
+        let rows = build_rows(&sample(), &[], &expanded, &[]);
         assert!(rows.iter().all(|r| r.name != "Archive"));
     }
 

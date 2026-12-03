@@ -30,6 +30,9 @@ mod focus;
 mod fonts;
 #[cfg(target_os = "macos")]
 mod fontsize;
+mod format_cmds;
+mod format_selftest;
+mod formatbar;
 #[cfg(target_os = "macos")]
 mod integration_selftest;
 #[cfg(target_os = "macos")]

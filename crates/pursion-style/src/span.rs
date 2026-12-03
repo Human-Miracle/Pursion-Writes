@@ -40,6 +40,9 @@ pub enum SpanKind {
     LinkUrl,
     /// A thematic break line (`---`, `***`).
     HorizontalRule,
+    /// Text inside `<span style="color:#RRGGBB">…</span>` (the tags are
+    /// `Syntax`). `rgb` is `0xRRGGBB`.
+    Colored { rgb: u32 },
 }
 
 /// A highlighted range.
