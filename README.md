@@ -74,6 +74,10 @@ note was moved to the Trash) the editor shows a quiet empty page with
   keep, and the other is saved as a conflict copy next to the file).
 - **Library notes and folders.** In a library you can create, rename, move
   and delete notes and folders from the sidebar (see below).
+- **Formatting.** A Format menu and a format bar docked in the title bar
+  (Format > Hide Format Bar) apply Markdown for you: headings, lists,
+  checklists, block quotes, bold, italic, strikethrough, code, indent,
+  tables and text colour (see below).
 - **Dictation.** Speak and it writes, with spoken punctuation and
   Markdown commands (⇧⌘D, see below).
 - **Wiki links.** `[[Note name]]` links open the matching note with ⌘-click.
@@ -133,6 +137,29 @@ folder it is in) never loses text or leaves a missing-file warning.
 - **Keys in the sidebar.** Arrow keys move and fold folders (→ opens, ←
   closes or goes up), Return renames, Tab or Esc return to the editor, and
   typing a character goes back to the editor.
+
+## Formatting
+
+Everything in the Format menu writes plain Markdown into the note; there
+is no hidden rich text. The same commands are on the format bar at the
+bottom of the window, which stays visible (hide it with Format > Hide
+Format Bar).
+
+- **Block styles:** Title, Heading, Subheading, Body, Monospaced, Bulleted,
+  Numbered, Checklist and Block Quote.
+- **Inline styles:** Bold, Italic, Strikethrough and Code. With a selection
+  they wrap it; without one they insert the markers around the caret.
+- **Lists.** Return continues a bulleted, numbered or checklist item (and
+  ends the list on an empty item). Tab and ⌘] nest an item, ⇧Tab and ⌘[
+  outdent it. Clicking a `[ ]` box ticks it.
+- **Tables.** Insert Table (⌥⌘T) adds a Markdown table at the caret.
+- **Text colour.** The Text Color submenu stores colour as
+  `<span style="color:#RRGGBB">…</span>`, which the preview renders.
+- **Paste.** ⌘V turns copied web or rich text into Markdown (headings,
+  links, lists, emphasis). Text copied from the editor itself stays plain.
+  Paste as Plain Text (⌥⇧⌘V) skips the conversion.
+- **Pinned notes.** Pin a note from the sidebar's context menu to list it
+  first in the sidebar.
 
 ## Dictation
 
@@ -200,6 +227,7 @@ the plain `cargo run` binary has no usage descriptions.
 | Use Selection for Find | ⌘E |
 | Start Dictation (Pursion) | ⇧⌘D |
 | Dictation Language | Menu only |
+| Paste as Plain Text | ⌥⇧⌘V |
 | **Sidebar (when it has the keyboard)** | |
 | Rename the selected row | Return |
 | Move the selected row to the Trash | ⌘⌫ |
@@ -218,6 +246,18 @@ the plain `cargo run` binary has no usage descriptions.
 | Actual Size | ⌘0 |
 | Show Stats | ⌥⌘I |
 | Enter Full Screen | ⌃⌘F |
+| **Format** | |
+| Title / Heading / Subheading / Body | ⇧⌘T / ⇧⌘H / ⇧⌘J / ⇧⌘B |
+| Monospaced | ⇧⌘M |
+| Bulleted / Numbered / Checklist | ⇧⌘8 / ⇧⌘9 / ⇧⌘7 |
+| Block Quote | ⌘' |
+| Bold / Italic | ⌘B / ⌘I |
+| Strikethrough | ⇧⌘X |
+| Code | ⇧⌘E |
+| Indent / Outdent | ⌘] / ⌘[ |
+| Insert Table | ⌥⌘T |
+| Text Color | Menu only |
+| Hide Format Bar | Menu only |
 | **Window** | |
 | Minimize | ⌘M |
 | **Help** | |
@@ -229,8 +269,8 @@ the plain `cargo run` binary has no usage descriptions.
 The writing font is **iA Writer Quattro S** (Regular, Bold, Italic and
 Bold Italic), designed by Information Architects Inc. and bundled with the
 app. The fonts are licensed under the SIL Open Font License; the licence
-text is in `crates/pursion-writes/resources/fonts/OFL.txt`, and the About
-panel carries the credit.
+text is in `crates/pursion-writes/resources/fonts/OFL.txt`, and it is also shown in the app
+under Help > Acknowledgements….
 
 Pursion Writes is an independent app. It is not made by, or affiliated
 with, Information Architects.
@@ -267,3 +307,39 @@ join the Apple Developer Program, create a "Developer ID Application" certificat
 
     xcrun notarytool store-credentials pursion-notary --apple-id <you> --team-id <TEAM>
     SIGN_IDENTITY="Developer ID Application: <Name> (<TEAM>)" NOTARY_PROFILE=pursion-notary scripts/package.sh
+
+## Development
+
+The project is a Cargo workspace. Only the app crate uses `unsafe` code or
+AppKit; the other crates are pure Rust with unit tests.
+
+| Crate | Role |
+|---|---|
+| `crates/pursion-core` | UTF-16 range and offset helpers, `Document`, atomic writes, autosave, vault and file watcher |
+| `crates/pursion-style` | Markdown highlighter, focus ranges, part-of-speech spans, formatting, paste conversion, HTML export |
+| `crates/pursion-search` | Fuzzy matcher, search index, link graph, background indexer |
+| `crates/pursion-writes` | The app binary: AppKit UI, TextKit 2 editor, dictation, bundling |
+
+Dependencies point one way: `writes -> {style, search} -> core`.
+
+```sh
+source "$HOME/.cargo/env"
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo fmt --all
+cargo run -p pursion-writes -- path/to/note.md
+```
+
+The app has built-in self-tests that drive the real UI (set
+`PURSION_SELFTEST=1`, `PURSION_LIBRARY_SELFTEST=1` and others, always with
+`PURSION_DEFAULTS_SUITE` and `PURSION_DOCUMENTS_DIR` pointing at scratch
+locations so your real preferences and notes are untouched). They are
+listed in [CLAUDE.md](CLAUDE.md). Design tokens, data flow and the
+threading model are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md);
+AppKit/`objc2` pitfalls are in [docs/OBJC2_NOTES.md](docs/OBJC2_NOTES.md).
+
+## Licence
+
+The source code is released under the MIT licence (see [LICENSE](LICENSE)).
+The bundled fonts are under the SIL Open Font License (see Font above).
